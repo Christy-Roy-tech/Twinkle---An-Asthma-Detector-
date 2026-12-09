@@ -1,0 +1,51 @@
+{
+  "model_name": "twinkle_1d_cnn",
+  "opset": 13,
+  "ir_version": 8,
+  "input_name": "input",
+  "output_name": "risk_prob",
+  "input_shape": [
+    1,
+    7,
+    30
+  ],
+  "feature_names": [
+    "flex_norm",
+    "resp_rate",
+    "hr_bpm",
+    "motion_energy",
+    "pm25",
+    "o3",
+    "humidity"
+  ],
+  "norm_mean": [
+    0.5,
+    26.0,
+    105.0,
+    0.15,
+    35.0,
+    50.0,
+    65.0
+  ],
+  "norm_scale": [
+    0.25,
+    10.0,
+    22.0,
+    0.25,
+    40.0,
+    50.0,
+    15.0
+  ],
+  "risk_thresholds": {
+    "moderate": 0.4,
+    "high": 0.7
+  },
+  "validation_metrics": {
+    "loss": 0.0,
+    "accuracy": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0
+  },
+  "bme680_present": false
+}

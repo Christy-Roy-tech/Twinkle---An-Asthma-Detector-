@@ -1,0 +1,31 @@
+{
+  "fetched_at_utc": "2026-12-08T18:10:16.587878+00:00",
+  "location": {
+    "name": "Thiruvananthapuram",
+    "lat": 8.5241,
+    "lon": 76.9366
+  },
+  "profiles": {
+    "live_or_cached": {
+      "pm25": 32.6,
+      "o3": 165.0,
+      "humidity": 86.0,
+      "temp_c": 26.4,
+      "source": "open-meteo-live"
+    },
+    "clean": {
+      "pm25": 18.0,
+      "o3": 22.0,
+      "humidity": 58.0,
+      "temp_c": 27.5,
+      "source": "preset-clean"
+    },
+    "high_trigger": {
+      "pm25": 125.0,
+      "o3": 88.0,
+      "humidity": 82.0,
+      "temp_c": 31.0,
+      "source": "preset-high-trigger"
+    }
+  }
+}

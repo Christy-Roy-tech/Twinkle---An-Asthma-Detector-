@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Twinkle — Pediatric Bronchospasm Digital Twin</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --surface: #121c2f;
+      --surface-2: #18253d;
+      --border: #253656;
+      --text: #e8f0fe;
+      --muted: #93a7c8;
+      --low: #22c55e;
+      --moderate: #f59e0b;
+      --high: #ef4444;
+      --play: #38bdf8;
+      --accent: #60a5fa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top right, #162442 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 18px 22px 32px;
+    }
+    .container { max-width: 1380px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+
+    /* Header */
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 14px 18px; border-radius: 14px;
+      background: var(--surface); border: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-icon {
+      width: 40px; height: 40px; border-radius: 11px;
+      background: linear-gradient(135deg, #38bdf8, #818cf8);
+      display: grid; place-items: center; font-weight: 800; font-size: 20px; color: #08101f;
+    }
+    .brand h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: 0.2px; }
+    .brand p { font-size: 0.82rem; color: var(--muted); }
+    .status-pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill {
+      font-size: 0.78rem; padding: 5px 10px; border-radius: 999px;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--low); }
+    .btn {
+      cursor: pointer; border: 1px solid var(--border); background: var(--surface-2);
+      color: var(--text); padding: 7px 12px; border-radius: 9px; font-size: 0.82rem;
+      font-weight: 600; transition: all 0.15s ease;
+    }
+    .btn:hover { border-color: var(--accent); background: #203152; }
+    .btn.active { background: #2563eb; border-color: #60a5fa; color: #fff; }
+
+    /* Alert Banner */
+    .alert-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 14px 18px; border-radius: 12px; border: 1px solid var(--high);
+      background: rgba(239, 68, 68, 0.14);
+    }
+    .alert-banner.moderate { border-color: var(--moderate); background: rgba(245, 158, 11, 0.14); }
+    .alert-banner.visible { display: flex; }
+    .alert-banner h3 { font-size: 0.98rem; margin-bottom: 3px; }
+    .alert-banner p { font-size: 0.84rem; color: #dbe7ff; }
+
+    /* Grid */
+    .grid-top { display: grid; grid-template-columns: 1.05fr 1.15fr 0.95fr; gap: 16px; }
+    .grid-mid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
+    .grid-bot { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 1100px) {
+      .grid-top, .grid-mid, .grid-bot { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-title {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 0.88rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px;
+    }
+
+    /* Risk Gauge */
+    .gauge-wrap { display: flex; align-items: center; gap: 18px; }
+    .gauge-svg { width: 155px; height: 155px; flex-shrink: 0; }
+    .risk-badge {
+      display: inline-block; padding: 4px 12px; border-radius: 999px;
+      font-size: 0.85rem; font-weight: 800; letter-spacing: 0.5px; margin-bottom: 6px;
+      background: rgba(34, 197, 94, 0.18); color: var(--low); border: 1px solid var(--low);
+    }
+    .risk-badge.MODERATE { background: rgba(245, 158, 11, 0.18); color: var(--moderate); border-color: var(--moderate); }
+    .risk-badge.HIGH { background: rgba(239, 68, 68, 0.22); color: var(--high); border-color: var(--high); }
+    .play-pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px;
+      border-radius: 8px; font-size: 0.8rem; font-weight: 600;
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35); color: #bae6fd;
+    }
+    .play-pill.inactive {
+      background: rgba(148, 163, 184, 0.1); border-color: var(--border); color: var(--muted);
+    }
+
+    /* Digital Twin + UNO Q Matrix */
+    .twin-flex { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: center; }
+    .lung-stage {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; display: flex; flex-direction: column; align-items: center; gap: 6px;
+    }
+    .unoq-stage {
+      background: #0c1729; border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; display: flex; flex-direction: column; align-items: center; gap: 10px;
+    }
+    .matrix-grid {
+      display: grid; grid-template-columns: repeat(13, 11px); gap: 3px;
+      padding: 8px; background: #060b14; border-radius: 8px; border: 1px solid #1e2d4a;
+    }
+    .px { width: 11px; height: 11px; border-radius: 2px; background: #14223a; transition: background 0.12s; }
+    .px.on { background: #38bdf8; box-shadow: 0 0 6px #38bdf8; }
+    .rgb-row { display: flex; align-items: center; gap: 10px; font-size: 0.8rem; color: var(--muted); }
+    .rgb-bulb { width: 14px; height: 14px; border-radius: 50%; background: var(--low); box-shadow: 0 0 10px var(--low); }
+
+    /* Vitals Grid */
+    .metrics-4 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .metric-box {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    }
+    .metric-label { font-size: 0.75rem; color: var(--muted); }
+    .metric-val { font-size: 1.45rem; font-weight: 700; margin-top: 2px; }
+    .metric-sub { font-size: 0.73rem; color: var(--muted); margin-top: 2px; }
+
+    /* Env & Controls */
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .env-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+
+    /* Chart */
+    canvas { width: 100%; height: 210px; background: #0d1628; border-radius: 10px; border: 1px solid var(--border); }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.78rem; color: var(--muted); }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 10px; height: 10px; border-radius: 2px; }
+
+    /* Packet & Alerts Log */
+    pre {
+      background: #0a111f; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; font-size: 0.78rem; color: #93c5fd; overflow-x: auto; line-height: 1.45;
+    }
+    .alert-list { display: flex; flex-direction: column; gap: 8px; max-height: 170px; overflow-y: auto; }
+    .alert-item {
+      padding: 9px 11px; border-radius: 9px; background: var(--surface-2);
+      border-left: 3px solid var(--moderate); font-size: 0.8rem;
+    }
+    .alert-item.HIGH { border-left-color: var(--high); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="brand-icon">T</div>
+        <div>
+          <h1>Twinkle — Pediatric Bronchospasm Digital Twin</h1>
+          <p>Arduino UNO Q (STM32U585 3.3V Sensors + QRB2210 1D-CNN ONNX) &bull; Ages 1+</p>
+        </div>
+      </div>
+      <div class="status-pills">
+        <span class="pill"><span class="dot" id="wsDot"></span><span id="wsLabel">Connecting...</span></span>
+        <span class="pill" id="sourcePill">Source: --</span>
+        <span class="pill" id="backendPill">Model: --</span>
+        <button class="btn" id="audioToggleBtn" onclick="toggleAudio()">Sound Alerts: OFF</button>
+      </div>
+    </header>
+
+    <div class="alert-banner" id="alertBanner">
+      <div>
+        <h3 id="alertTitle">Alert</h3>
+        <p id="alertMsg">--</p>
+      </div>
+      <button class="btn" onclick="ackAlerts()">Acknowledge</button>
+    </div>
+
+    <div class="grid-top">
+      <!-- Risk Gauge Card -->
+      <div class="card">
+        <div class="card-title">
+          <span>Bronchospasm Risk Twin</span>
+          <span id="windowFillBadge">Window: 0/30</span>
+        </div>
+        <div class="gauge-wrap">
+          <svg class="gauge-svg" viewBox="0 0 140 140">
+            <circle cx="70" cy="70" r="56" fill="none" stroke="#1e2d4a" stroke-width="12" />
+            <circle id="gaugeArc" cx="70" cy="70" r="56" fill="none" stroke="#22c55e" stroke-width="12"
+              stroke-linecap="round" stroke-dasharray="351.86" stroke-dashoffset="351.86"
+              transform="rotate(-90 70 70)" />
+            <text x="70" y="68" text-anchor="middle" fill="#e8f0fe" font-size="26" font-weight="800" id="riskPctText">0%</text>
+            <text x="70" y="88" text-anchor="middle" fill="#93a7c8" font-size="11">1D-CNN Risk</text>
+          </svg>
+          <div>
+            <div class="risk-badge" id="riskBadge">LOW</div>
+            <div style="font-size:0.83rem; color:var(--muted); margin-bottom:10px;">
+              Raw CNN: <strong id="rawCnnText">0.00</strong> &bull; Excursion: <strong id="excursionText">0.30</strong>
+            </div>
+            <div class="play-pill inactive" id="playFilterPill">
+              <span id="playFilterText">Resting Baseline (Play Filter Standby)</span>
+            </div>
+          </div>
+        </div>
+        <div style="font-size:0.79rem; color:var(--muted);" id="clinicalNote">
+          Monitoring calm resting respiratory &amp; cardiac baseline.
+        </div>
+      </div>
+
+      <!-- Digital Twin + UNO Q LED Matrix Mirror -->
+      <div class="card">
+        <div class="card-title">
+          <span>Live Chest Twin &amp; UNO Q Hardware Mirror</span>
+          <span id="mcuCmdBadge">MCU: RISK:LOW</span>
+        </div>
+        <div class="twin-flex">
+          <div class="lung-stage">
+            <svg width="135" height="125" viewBox="0 0 140 130">
+              <rect x="65" y="10" width="10" height="24" rx="4" fill="#64748b" />
+              <g id="lungGroup" transform="translate(70,74) scale(1)">
+                <path d="M-6,-34 C-26,-36 -46,-14 -44,18 C-43,36 -28,42 -10,36 C-5,34 -4,18 -4,-6 Z"
+                  id="leftLung" fill="rgba(56,189,248,0.38)" stroke="#38bdf8" stroke-width="2.5" />
+                <path d="M6,-34 C26,-36 46,-14 44,18 C43,36 28,42 10,36 C5,34 4,18 4,-6 Z"
+                  id="rightLung" fill="rgba(56,189,248,0.38)" stroke="#38bdf8" stroke-width="2.5" />
+              </g>
+            </svg>
+            <div style="font-size:0.78rem; color:var(--muted);">
+              Chest Expansion: <strong id="flexText">0.44</strong>
+            </div>
+          </div>
+          <div class="unoq-stage">
+            <div class="matrix-grid" id="ledMatrix"></div>
+            <div class="rgb-row">
+              <span class="rgb-bulb" id="rgbBulb"></span>
+              <span id="rgbText">RGB Status: Green (LOW)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Physical Sensor Vitals (ONLY 3 MCU Sensors) -->
+      <div class="card">
+        <div class="card-title">
+          <span>STM32U585 Sensors (3.3V)</span>
+          <span>2 Hz</span>
+        </div>
+        <div class="metrics-4">
+          <div class="metric-box">
+            <div class="metric-label">Breathing Rate (Flex A0)</div>
+            <div class="metric-val" id="rrVal">24.0</div>
+            <div class="metric-sub">breaths / min</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Heart Rate (MAX30102)</div>
+            <div class="metric-val" id="hrVal">98.0</div>
+            <div class="metric-sub">bpm (I2C D20/D21)</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Motion (MPU-6050)</div>
+            <div class="metric-val" id="motionVal">0.05</div>
+            <div class="metric-sub">g-energy (I2C D20/D21)</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Toddler Play Flag</div>
+            <div class="metric-val" id="activeVal">false</div>
+            <div class="metric-sub">is_active filter</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-mid">
+      <!-- Live 2 Hz Telemetry Chart -->
+      <div class="card">
+        <div class="card-title">
+          <span>Real-Time 2 Hz Physiological &amp; Risk Waveform</span>
+          <span class="legend">
+            <span><i class="swatch" style="background:#38bdf8"></i>Flex Norm</span>
+            <span><i class="swatch" style="background:#a78bfa"></i>Resp Rate</span>
+            <span><i class="swatch" style="background:#f472b6"></i>Heart Rate</span>
+            <span><i class="swatch" style="background:#f59e0b"></i>Risk Score</span>
+          </span>
+        </div>
+        <canvas id="waveCanvas" width="780" height="210"></canvas>
+      </div>
+
+      <!-- Outdoor Environmental Triggers + Demo Controls -->
+      <div class="card">
+        <div class="card-title">
+          <span>Outdoor Triggers (Open-Meteo / air_cache.json)</span>
+          <span id="airSourceBadge">--</span>
+        </div>
+        <div class="env-3">
+          <div class="metric-box">
+            <div class="metric-label">PM2.5</div>
+            <div class="metric-val" id="pm25Val">32.0</div>
+            <div class="metric-sub">&mu;g/m&sup3;</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Ozone (O&sub3;)</div>
+            <div class="metric-val" id="o3Val">28.0</div>
+            <div class="metric-sub">&mu;g/m&sup3;</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Humidity</div>
+            <div class="metric-val" id="humVal">65.0</div>
+            <div class="metric-sub">% RH</div>
+          </div>
+        </div>
+        <div style="font-size:0.78rem; color:var(--muted);">Air Profile Switch (No BME680 / Outdoor Only):</div>
+        <div class="btn-row" id="profileBtns">
+          <button class="btn" data-profile="live_or_cached" onclick="setProfile('live_or_cached')">Live / Cached</button>
+          <button class="btn" data-profile="clean" onclick="setProfile('clean')">Clean Preset</button>
+          <button class="btn" data-profile="high_trigger" onclick="setProfile('high_trigger')">High Trigger Preset</button>
+        </div>
+        <div style="font-size:0.78rem; color:var(--muted);">Hackathon Demo Scenario (Simulator Mode):</div>
+        <div class="btn-row" id="scenarioBtns">
+          <button class="btn" data-scenario="resting_calm" onclick="setScenario('resting_calm')">Resting Calm</button>
+          <button class="btn" data-scenario="toddler_play" onclick="setScenario('toddler_play')">Toddler Play</button>
+          <button class="btn" data-scenario="early_bronchospasm" onclick="setScenario('early_bronchospasm')">Early Bronchospasm</button>
+          <button class="btn" data-scenario="acute_trigger" onclick="setScenario('acute_trigger')">Acute Trigger</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-bot">
+      <div class="card">
+        <div class="card-title">
+          <span>Locked 2 Hz JSON Packet (MCU &rarr; Linux)</span>
+          <span id="locationBadge">Thiruvananthapuram</span>
+        </div>
+        <pre id="packetPre">{}</pre>
+      </div>
+      <div class="card">
+        <div class="card-title">
+          <span>Parent Alert Log</span>
+          <button class="btn" style="padding:3px 9px; font-size:0.74rem;" onclick="ackAlerts()">Mark All Read</button>
+        </div>
+        <div class="alert-list" id="alertList">
+          <div style="font-size:0.82rem; color:var(--muted);">No alerts triggered yet.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CIRC = 2 * Math.PI * 56;
+    let audioEnabled = false;
+    let lastBeepAlertId = 0;
+    let matrixPhase = 0;
+
+    // Build 8x13 LED Matrix grid
+    const matrixEl = document.getElementById("ledMatrix");
+    const pxEls = [];
+    for (let i = 0; i < 104; i++) {
+      const d = document.createElement("div");
+      d.className = "px";
+      matrixEl.appendChild(d);
+      pxEls.push(d);
+    }
+
+    function toggleAudio() {
+      audioEnabled = !audioEnabled;
+      document.getElementById("audioToggleBtn").textContent = `Sound Alerts: ${audioEnabled ? "ON" : "OFF"}`;
+    }
+
+    function playChime() {
+      if (!audioEnabled) return;
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(660, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.18);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.45);
+      } catch (_) {}
+    }
+
+    function renderMatrixMirror(riskState, flexNorm, isActive) {
+      matrixPhase = (matrixPhase + 1) % 8;
+      const grid = new Array(104).fill(0);
+      const setPx = (r, c) => {
+        if (r >= 0 && r < 8 && c >= 0 && c < 13) grid[r * 13 + c] = 1;
+      };
+      if (riskState === "LOW") {
+        setPx(3, 6);
+        if (matrixPhase % 2 === 0) {
+          setPx(2, 6); setPx(4, 6); setPx(3, 5); setPx(3, 7);
+        } else {
+          setPx(1, 6); setPx(5, 6); setPx(3, 4); setPx(3, 8);
+        }
+        const cols = Math.round(flexNorm * 12);
+        for (let c = 0; c <= cols; c++) setPx(7, c);
+      } else if (riskState === "MODERATE") {
+        if (matrixPhase % 2 === 0) {
+          for (let d = 0; d <= 3; d++) {
+            setPx(3 - d, 6 - (3 - d)); setPx(3 - d, 6 + (3 - d));
+            setPx(4 + d, 6 - (3 - d)); setPx(4 + d, 6 + (3 - d));
+          }
+        }
+      } else {
+        if (matrixPhase % 2 === 0) {
+          for (let c = 0; c < 13; c++) { setPx(0, c); setPx(7, c); }
+          for (let r = 0; r < 8; r++) { setPx(r, 0); setPx(r, 12); }
+        }
+        for (let r = 1; r <= 4; r++) setPx(r, 6);
+        setPx(6, 6);
+      }
+      if (isActive) { setPx(0, 12); setPx(0, 11); }
+      for (let i = 0; i < 104; i++) {
+        pxEls[i].classList.toggle("on", grid[i] === 1);
+      }
+    }
+
+    function drawWaveforms(history) {
+      const canvas = document.getElementById("waveCanvas");
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      ctx.strokeStyle = "#1c2b47";
+      ctx.lineWidth = 1;
+      for (let g = 1; g < 4; g++) {
+        const y = (h / 4) * g;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+      }
+      if (!history || history.length < 2) return;
+
+      const slice = history.slice(-60);
+      const plotSeries = (getter, color) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        slice.forEach((pt, idx) => {
+          const x = (idx / Math.max(1, slice.length - 1)) * (w - 16) + 8;
+          const norm = Math.max(0, Math.min(1, getter(pt)));
+          const y = h - 12 - norm * (h - 24);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+
+      plotSeries(p => p.flex_norm, "#38bdf8");
+      plotSeries(p => (p.resp_rate - 10) / 55, "#a78bfa");
+      plotSeries(p => (p.hr_bpm - 60) / 130, "#f472b6");
+      plotSeries(p => p.risk_score, "#f59e0b");
+    }
+
+    function updateUI(data) {
+      const pkt = data.packet || {};
+      const risk = data.risk_state || "LOW";
+      const score = Number(data.risk_score || 0);
+      const pct = Math.round(score * 100);
+
+      document.getElementById("sourcePill").textContent = `Source: ${data.source_mode || "--"}`;
+      document.getElementById("backendPill").textContent = `Engine: ${data.inference_backend || "--"}`;
+      document.getElementById("windowFillBadge").textContent = `Window: ${data.window_fill || 0}/${data.window_target || 30}`;
+
+      // Gauge
+      const arc = document.getElementById("gaugeArc");
+      arc.style.strokeDashoffset = CIRC * (1 - score);
+      const color = risk === "HIGH" ? "#ef4444" : risk === "MODERATE" ? "#f59e0b" : "#22c55e";
+      arc.style.stroke = color;
+      document.getElementById("riskPctText").textContent = `${pct}%`;
+
+      const badge = document.getElementById("riskBadge");
+      badge.textContent = risk;
+      badge.className = `risk-badge ${risk}`;
+      document.getElementById("rawCnnText").textContent = Number(data.raw_cnn_score || 0).toFixed(2);
+      document.getElementById("excursionText").textContent = Number(data.chest_excursion || 0).toFixed(2);
+
+      const playPill = document.getElementById("playFilterPill");
+      const playText = document.getElementById("playFilterText");
+      if (data.play_filtered) {
+        playPill.className = "play-pill";
+        playText.textContent = "Play Filter Active: Normal toddler motion suppressed";
+      } else {
+        playPill.className = "play-pill inactive";
+        playText.textContent = "Resting Monitor: Clean respiratory baseline";
+      }
+
+      const noteEl = document.getElementById("clinicalNote");
+      if (data.play_filtered) {
+        noteEl.textContent = "MPU-6050 detected active play; elevated HR/RR are attenuated to avoid false alerts.";
+      } else if (risk === "HIGH") {
+        noteEl.textContent = "Warning: Resting tachypnea, shallow chest expansion, and outdoor airway triggers aligned.";
+      } else if (risk === "MODERATE") {
+        noteEl.textContent = "Caution: Early airway stress signs detected while resting. Monitor child closely.";
+      } else {
+        noteEl.textContent = "Calm resting respiratory and cardiac baseline within expected age 1+ range.";
+      }
+
+      // Lung twin animation
+      const scale = 0.84 + (pkt.flex_norm || 0.44) * 0.34;
+      const lungGroup = document.getElementById("lungGroup");
+      lungGroup.setAttribute("transform", `translate(70,74) scale(${scale.toFixed(3)})`);
+      const lungStroke = color;
+      const lungFill = risk === "HIGH" ? "rgba(239,68,68,0.35)" : risk === "MODERATE" ? "rgba(245,158,11,0.35)" : "rgba(56,189,248,0.38)";
+      document.getElementById("leftLung").setAttribute("stroke", lungStroke);
+      document.getElementById("rightLung").setAttribute("stroke", lungStroke);
+      document.getElementById("leftLung").setAttribute("fill", lungFill);
+      document.getElementById("rightLung").setAttribute("fill", lungFill);
+      document.getElementById("flexText").textContent = Number(pkt.flex_norm || 0).toFixed(2);
+
+      // UNO Q Matrix & RGB
+      document.getElementById("mcuCmdBadge").textContent = `MCU: ${data.mcu_command || "RISK:LOW"}`;
+      renderMatrixMirror(risk, pkt.flex_norm || 0.44, Boolean(pkt.is_active));
+      const rgbBulb = document.getElementById("rgbBulb");
+      const rgbText = document.getElementById("rgbText");
+      if (risk === "HIGH") {
+        rgbBulb.style.background = "#ef4444"; rgbBulb.style.boxShadow = "0 0 12px #ef4444";
+        rgbText.textContent = "RGB Status: Flashing Red (HIGH)";
+      } else if (data.play_filtered) {
+        rgbBulb.style.background = "#38bdf8"; rgbBulb.style.boxShadow = "0 0 10px #38bdf8";
+        rgbText.textContent = "RGB Status: Blue Pulse (Play Filter)";
+      } else if (risk === "MODERATE") {
+        rgbBulb.style.background = "#f59e0b"; rgbBulb.style.boxShadow = "0 0 10px #f59e0b";
+        rgbText.textContent = "RGB Status: Amber (MODERATE)";
+      } else {
+        rgbBulb.style.background = "#22c55e"; rgbBulb.style.boxShadow = "0 0 10px #22c55e";
+        rgbText.textContent = "RGB Status: Green (LOW)";
+      }
+
+      // Sensor cards
+      document.getElementById("rrVal").textContent = Number(pkt.resp_rate || 0).toFixed(1);
+      document.getElementById("hrVal").textContent = Number(pkt.hr_bpm || 0).toFixed(1);
+      document.getElementById("motionVal").textContent = Number(pkt.motion_energy || 0).toFixed(2);
+      document.getElementById("activeVal").textContent = String(Boolean(pkt.is_active));
+
+      // Outdoor Air
+      const air = data.air || {};
+      document.getElementById("pm25Val").textContent = Number(pkt.pm25 || 0).toFixed(1);
+      document.getElementById("o3Val").textContent = Number(pkt.o3 || 0).toFixed(1);
+      document.getElementById("humVal").textContent = Number(pkt.humidity || 0).toFixed(1);
+      document.getElementById("airSourceBadge").textContent = air.source || "--";
+      document.getElementById("locationBadge").textContent = (data.location && data.location.name) || "Thiruvananthapuram";
+
+      document.querySelectorAll("#profileBtns .btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.profile === air.profile);
+      });
+      document.querySelectorAll("#scenarioBtns .btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.scenario === data.scenario);
+      });
+
+      // Locked Packet JSON
+      document.getElementById("packetPre").textContent = JSON.stringify(pkt, null, 2);
+
+      // Charts
+      drawWaveforms(data.history || []);
+
+      // Alerts
+      const activeAlert = data.active_alert;
+      const banner = document.getElementById("alertBanner");
+      if (activeAlert) {
+        banner.className = `alert-banner visible ${activeAlert.risk_state === "MODERATE" ? "moderate" : ""}`;
+        document.getElementById("alertTitle").textContent = `${activeAlert.title} (${Math.round(activeAlert.risk_score * 100)}%)`;
+        document.getElementById("alertMsg").textContent = activeAlert.message;
+        if (activeAlert.alert_id !== lastBeepAlertId) {
+          lastBeepAlertId = activeAlert.alert_id;
+          playChime();
+        }
+      } else {
+        banner.className = "alert-banner";
+      }
+
+      const alertList = document.getElementById("alertList");
+      const alerts = data.alerts || [];
+      if (alerts.length === 0) {
+        alertList.innerHTML = '<div style="font-size:0.82rem; color:var(--muted);">No alerts triggered yet.</div>';
+      } else {
+        alertList.innerHTML = alerts.map(a => `
+          <div class="alert-item ${a.risk_state}">
+            <strong>[${a.risk_state}] ${a.title}</strong> (${Math.round(a.risk_score * 100)}%)
+            <span style="float:right; color:var(--muted);">${a.acknowledged ? "Ack" : "Active"}</span>
+            <div style="color:var(--muted); margin-top:3px;">${a.message}</div>
+          </div>
+        `).join("");
+      }
+    }
+
+    async function setProfile(name) {
+      await fetch(`/api/profile/${name}`, { method: "POST" });
+    }
+    async function setScenario(name) {
+      await fetch(`/api/scenario/${name}`, { method: "POST" });
+    }
+    async function ackAlerts() {
+      await fetch("/api/alerts/ack", { method: "POST" });
+    }
+
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      const dot = document.getElementById("wsDot");
+      const label = document.getElementById("wsLabel");
+
+      ws.onopen = () => {
+        dot.style.background = "#22c55e";
+        label.textContent = "Live 2 Hz Stream";
+      };
+      ws.onmessage = (ev) => {
+        try {
+          updateUI(JSON.parse(ev.data));
+        } catch (_) {}
+      };
+      ws.onclose = () => {
+        dot.style.background = "#f59e0b";
+        label.textContent = "Reconnecting...";
+        setTimeout(connectWS, 1500);
+      };
+    }
+
+    fetch("/api/state").then(r => r.json()).then(updateUI).catch(() => {});
+    connectWS();
+  </script>
+</body>
+</html>
