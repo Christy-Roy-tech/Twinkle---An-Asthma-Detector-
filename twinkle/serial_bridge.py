@@ -1,9 +1,12 @@
 """
-Arduino UNO Q Serial / RouterBridge Link (STM32U585 MCU <-> QRB2210 Linux MPU).
+Arduino UNO Q Bridge & Serial Link (STM32U585 MCU <-> QRB2210 Linux MPU).
 
-Reads ~2 Hz locked JSON packets from the STM32U585 over UART/USB-CDC
-(`pyserial`) and writes `RISK:<STATE>` / `ENV:<pm25>,<o3>,<humidity>`
-feedback commands back to the MCU for the 8x13 LED matrix & RGB LEDs.
+Primary link inside Arduino App Lab: `arduino.app_utils.Bridge` over
+`/var/run/arduino-router.sock`, receiving 2 Hz `twinkle_packet` JSON strings and
+5 Hz `imu_flex_batch` (25 Hz raw IMU + flex) batches, and pushing `RISK:<STATE>` /
+`ENV:<pm25>,<o3>,<humidity>` commands back via `Bridge.notify("set_risk_state", ...)`.
+
+Fallback link outside App Lab: UART/USB-CDC (`pyserial`) when available.
 """
 
 from __future__ import annotations
@@ -11,7 +14,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Callable, Optional, Sequence
+from collections import deque
+from typing import Any, Callable, Deque, Optional, Sequence, Tuple
 
 try:
     import serial  # type: ignore
@@ -19,9 +23,16 @@ try:
 except Exception:  # pragma: no cover
     serial = None  # type: ignore
 
+try:
+    import numpy as np
+    from breathing import estimate_breathing_rate
+except Exception:  # pragma: no cover
+    np = None  # type: ignore
+    estimate_breathing_rate = None  # type: ignore
+
 
 DEFAULT_CANDIDATE_PORTS: Sequence[str] = (
-    "/dev/ttyHS1",   # Qualcomm QRB2210 <-> STM32U585 hardware UART on UNO Q
+    "/dev/ttyHS1",
     "/dev/ttyACM0",
     "/dev/ttyUSB0",
 )
@@ -42,8 +53,124 @@ def detect_serial_port(explicit_port: Optional[str] = None) -> Optional[str]:
     return None
 
 
+class McuRouterBridge:
+    """Arduino App Lab RouterBridge adapter for STM32U585 <-> Python."""
+
+    def __init__(
+        self,
+        on_packet: Optional[Callable[[dict], None]] = None,
+        on_breathing: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        self._on_packet = on_packet
+        self._on_breathing = on_breathing
+        self._bridge = None
+        self._stop = threading.Event()
+        self._imu_lock = threading.Lock()
+        self._imu_buffer: Deque[Tuple[int, int, int, int, int]] = deque(maxlen=1500)
+        self._worker: Optional[threading.Thread] = None
+        self._last_env_sent = ""
+        self._last_risk_sent = ""
+        self.connected = False
+        self.packets_received = 0
+        self.last_packet_epoch_s = 0.0
+        self.last_error: Optional[str] = None
+
+    def start(self) -> bool:
+        try:
+            from arduino.app_utils import Bridge  # type: ignore
+
+            self._bridge = Bridge
+            Bridge.provide("twinkle_packet", self._handle_packet)
+            Bridge.provide("imu_flex_batch", self._handle_imu_batch)
+            self.connected = True
+            self.last_error = None
+            self._stop.clear()
+            self._worker = threading.Thread(
+                target=self._breathing_loop, name="twinkle-pca-breathing", daemon=True
+            )
+            self._worker.start()
+            return True
+        except Exception as exc:
+            self.connected = False
+            self.last_error = str(exc)
+            return False
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._worker and self._worker.is_alive():
+            self._worker.join(timeout=2.0)
+        self.connected = False
+
+    def _handle_packet(self, payload: str) -> None:
+        try:
+            pkt = json.loads(payload)
+            self.packets_received += 1
+            self.last_packet_epoch_s = time.time()
+            if self._on_packet is not None:
+                self._on_packet(pkt)
+        except Exception as exc:
+            self.last_error = str(exc)
+
+    def _handle_imu_batch(self, payload: str) -> None:
+        try:
+            rows = []
+            for rec in payload.split(";"):
+                if not rec:
+                    continue
+                parts = rec.split(",")
+                if len(parts) >= 5:
+                    rows.append(
+                        (
+                            int(parts[0]),
+                            int(parts[1]),
+                            int(parts[2]),
+                            int(parts[3]),
+                            int(parts[4]),
+                        )
+                    )
+            if not rows:
+                return
+            with self._imu_lock:
+                if self._imu_buffer and rows[0][0] < self._imu_buffer[-1][0]:
+                    self._imu_buffer.clear()
+                self._imu_buffer.extend(rows)
+        except Exception as exc:
+            self.last_error = str(exc)
+
+    def _breathing_loop(self) -> None:
+        while not self._stop.is_set():
+            time.sleep(2.0)
+            if np is None or estimate_breathing_rate is None or self._on_breathing is None:
+                continue
+            with self._imu_lock:
+                if len(self._imu_buffer) < 25 * 20:
+                    continue
+                arr = np.array(self._imu_buffer, dtype=float)
+            arr = arr[arr[:, 0] >= arr[-1, 0] - 30000.0]
+            try:
+                res = estimate_breathing_rate(arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3])
+                self._on_breathing(res)
+            except Exception as exc:
+                self.last_error = str(exc)
+
+    def send_feedback(self, risk_cmd: str, env_cmd: str) -> None:
+        if not self.connected or self._bridge is None:
+            return
+        try:
+            rc = risk_cmd.strip()
+            ec = env_cmd.strip()
+            if rc and rc != self._last_risk_sent:
+                self._bridge.notify("set_risk_state", rc)
+                self._last_risk_sent = rc
+            if ec and ec != self._last_env_sent:
+                self._bridge.notify("set_risk_state", ec)
+                self._last_env_sent = ec
+        except Exception as exc:
+            self.last_error = str(exc)
+
+
 class McuSerialBridge:
-    """Background reader/writer thread for the STM32U585 MCU."""
+    """Background UART/USB-CDC reader/writer thread for the STM32U585 MCU."""
 
     def __init__(
         self,
@@ -59,6 +186,8 @@ class McuSerialBridge:
         self._write_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self.connected = False
+        self.packets_received = 0
+        self.last_packet_epoch_s = 0.0
         self.last_error: Optional[str] = None
         self._last_env_sent = ""
 
@@ -112,6 +241,8 @@ class McuSerialBridge:
                 if not line.startswith("{"):
                     continue
                 pkt = json.loads(line)
+                self.packets_received += 1
+                self.last_packet_epoch_s = time.time()
                 if self._on_packet is not None:
                     self._on_packet(pkt)
             except Exception as exc:

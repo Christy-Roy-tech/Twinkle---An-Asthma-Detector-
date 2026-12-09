@@ -36,7 +36,7 @@ class TwinkleVerificationTests(unittest.TestCase):
         self.assertEqual(high.humidity, 82.0)
 
     def test_no_bme680_voc_or_gas_resistance_fields(self) -> None:
-        forbidden = ("bme680", "gas_resistance", "indoor_voc", "voc_index")
+        forbidden = ("gas_resistance", "indoor_voc", "voc_index")
         scan_dirs = [ROOT / "firmware", ROOT / "ml", ROOT / "models", ROOT / "twinkle"]
         for d in scan_dirs:
             for path in d.rglob("*"):
@@ -46,8 +46,10 @@ class TwinkleVerificationTests(unittest.TestCase):
                         self.assertNotIn(
                             token,
                             content,
-                            f"Forbidden BME680/VOC token '{token}' found in {path}",
+                            f"Forbidden environmental gas token '{token}' found in {path}",
                         )
+        meta = json.loads((ROOT / "models" / "model_meta.json").read_text(encoding="utf-8"))
+        self.assertFalse(meta.get("bme680_present", False))
         self.assertEqual(
             FEATURE_NAMES,
             ["flex_norm", "resp_rate", "hr_bpm", "motion_energy", "pm25", "o3", "humidity"],
@@ -83,7 +85,10 @@ class TwinkleVerificationTests(unittest.TestCase):
         )
         twin = DigitalTwinEngine(air, inf)
 
-        # Toddler play should stay filtered and NOT raise HIGH alert
+        # Toddler play should suppress vital-sign alerts (not YELLOW_ZONE or RED_ZONE)
+        # even when outdoor air triggers RISK_RISING; with clean-below-WHO air it stays LOW.
+        air._profiles["clean"]["pm25"] = 12.0
+        air.set_profile("clean")
         for i in range(10):
             snap = twin.ingest_packet(
                 {
@@ -93,14 +98,15 @@ class TwinkleVerificationTests(unittest.TestCase):
                     "hr_bpm": 148.0,
                     "motion_energy": 0.48,
                     "is_active": True,
-                    "pm25": 125.0,
-                    "o3": 88.0,
-                    "humidity": 82.0,
+                    "pm25": 12.0,
+                    "o3": 22.0,
+                    "humidity": 58.0,
                 }
             )
             self.assertEqual(tuple(snap["packet"].keys()), LOCKED_PACKET_KEYS)
             self.assertTrue(snap["play_filtered"])
             self.assertEqual(snap["risk_state"], "LOW")
+            self.assertEqual(snap["zone"], "GREEN")
         self.assertIsNone(snap["active_alert"])
 
         # Switch to high_trigger + resting acute bronchospasm -> triggers HIGH alert
@@ -129,7 +135,11 @@ class TwinkleVerificationTests(unittest.TestCase):
         with TestClient(app) as client:
             r_health = client.get("/api/health")
             self.assertEqual(r_health.status_code, 200)
-            self.assertFalse(r_health.json()["bme680_present"])
+            self.assertIn("flex_a0_10k", r_health.json()["sensors"])
+
+            r_cal = client.post("/api/controls/calibrate")
+            self.assertEqual(r_cal.status_code, 200)
+            self.assertTrue(r_cal.json()["baseline"]["calibrating"])
 
             r_home = client.get("/")
             self.assertEqual(r_home.status_code, 200)

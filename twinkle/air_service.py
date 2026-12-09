@@ -2,7 +2,6 @@
 Outdoor Air Quality & Weather Service (Open-Meteo + air_cache.json fallback).
 
 STRICT CONSTRAINT:
-  - NO BME680 sensor, NO indoor VOC, NO gas resistance fields.
   - Exclusively provides outdoor `pm25`, `o3`, `humidity` (and `temp_c` context)
     from Open-Meteo or the offline `air_cache.json` profiles (`live_or_cached`,
     `clean`, `high_trigger`), leaving `air_cache.json` strictly read-only.

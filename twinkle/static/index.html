@@ -289,12 +289,12 @@
         </div>
         <div class="metrics-4">
           <div class="metric-box">
-            <div class="metric-label">Breathing Rate (Flex A0)</div>
+            <div class="metric-label" id="rrLabel">Breathing Rate (Flex + IMU)</div>
             <div class="metric-val" id="rrVal">24.0</div>
             <div class="metric-sub" id="rrDeltaSub">bpm (+0% vs baseline)</div>
           </div>
           <div class="metric-box">
-            <div class="metric-label">Heart Rate (MAX30102)</div>
+            <div class="metric-label">Heart Rate &amp; SpO2 (MAX30102)</div>
             <div class="metric-val" id="hrVal">98.0</div>
             <div class="metric-sub" id="hrDeltaSub">bpm (+0% vs baseline)</div>
           </div>
@@ -331,6 +331,7 @@
           <span id="puffCountText">Reliever Puffs (&lt;4h): 0</span>
         </div>
         <div class="btn-row">
+          <button class="btn salbutamol" onclick="calibrateBaseline()" id="btnCalibrate">Calibrate 60s Baseline</button>
           <button class="btn salbutamol" onclick="logReliever()">Log Reliever Puff (Salbutamol)</button>
           <button class="btn" id="btnCold" onclick="toggleControl('cold_symptoms')">Cold Symptoms: OFF</button>
           <button class="btn" id="btnNight" onclick="toggleControl('night_waking')">Night Waking: OFF</button>
@@ -367,14 +368,15 @@
             <div class="metric-sub" id="coldAirSub">&deg;C Normal</div>
           </div>
         </div>
-        <div style="font-size:0.77rem; color:var(--muted);">Air Profile (No BME680 / Outdoor Only):</div>
+        <div style="font-size:0.77rem; color:var(--muted);">Outdoor Air Profile (Open-Meteo / Cache):</div>
         <div class="btn-row" id="profileBtns">
           <button class="btn" data-profile="live_or_cached" onclick="setProfile('live_or_cached')">Live / Cached</button>
           <button class="btn" data-profile="clean" onclick="setProfile('clean')">Clean Preset</button>
           <button class="btn" data-profile="high_trigger" onclick="setProfile('high_trigger')">High Trigger Preset</button>
         </div>
-        <div style="font-size:0.77rem; color:var(--muted);">Simulator Demo Regimes:</div>
+        <div style="font-size:0.77rem; color:var(--muted);">Input Mode &amp; Demo Replay:</div>
         <div class="btn-row" id="scenarioBtns">
+          <button class="btn" id="btnLiveMode" data-scenario="hardware_live" onclick="setLiveMode()">Live Sensors</button>
           <button class="btn" data-scenario="resting_calm" onclick="setScenario('resting_calm')">Calm Rest</button>
           <button class="btn" data-scenario="toddler_play" onclick="setScenario('toddler_play')">Active Play</button>
           <button class="btn" data-scenario="early_bronchospasm" onclick="setScenario('early_bronchospasm')">Yellow (+50%)</button>
@@ -594,14 +596,28 @@
       rgbText.textContent = `RGB Status: ${zone.replace("_", " ")} (${risk})`;
 
       // Sensor metrics
+      const diag = data.diagnostics || {};
       document.getElementById("rrVal").textContent = Number(pkt.resp_rate || 0).toFixed(1);
       document.getElementById("hrVal").textContent = Number(pkt.hr_bpm || 0).toFixed(1);
+      const rrSrc = diag.breathing_source === "mpu6050_pca+flex" ? "MPU+Flex" : "Flex A0";
       document.getElementById("rrDeltaSub").textContent =
-        `bpm (${base.rr_pct_delta >= 0 ? "+" : ""}${base.rr_pct_delta || 0}% vs baseline)`;
+        `bpm (${base.rr_pct_delta >= 0 ? "+" : ""}${base.rr_pct_delta || 0}% • ${rrSrc})`;
+      const spo2Txt = diag.spo2_est ? ` • SpO2~${Number(diag.spo2_est).toFixed(0)}%` : "";
       document.getElementById("hrDeltaSub").textContent =
-        `bpm (${base.hr_pct_delta >= 0 ? "+" : ""}${base.hr_pct_delta || 0}% vs baseline)`;
+        `bpm (${base.hr_pct_delta >= 0 ? "+" : ""}${base.hr_pct_delta || 0}%${spo2Txt})`;
       document.getElementById("motionVal").textContent = Number(pkt.motion_energy || 0).toFixed(2);
       document.getElementById("activeVal").textContent = String(Boolean(pkt.is_active));
+
+      const calBtn = document.getElementById("btnCalibrate");
+      if (base.calibrating) {
+        calBtn.textContent = `Calibrating (${base.samples_collected || 0}/120)...`;
+        calBtn.classList.add("active");
+      } else {
+        calBtn.textContent = "Calibrate 60s Baseline";
+        calBtn.classList.remove("active");
+      }
+      const liveBtn = document.getElementById("btnLiveMode");
+      liveBtn.style.display = data.hardware_connected ? "inline-block" : "none";
 
       // Air
       const air = data.air || {};
@@ -639,6 +655,8 @@
 
     async function setProfile(name) { await fetch(`/api/profile/${name}`, { method: "POST" }); }
     async function setScenario(name) { await fetch(`/api/scenario/${name}`, { method: "POST" }); }
+    async function setLiveMode() { await fetch("/api/mode/live", { method: "POST" }); }
+    async function calibrateBaseline() { await fetch("/api/controls/calibrate", { method: "POST" }); }
     async function setAgeGroup(ag) { await fetch(`/api/settings/age_group/${ag}`, { method: "POST" }); }
     async function logReliever() { await fetch("/api/controls/reliever", { method: "POST" }); }
     async function clearReliever() { await fetch("/api/controls/reliever/clear", { method: "POST" }); }

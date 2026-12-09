@@ -6,7 +6,7 @@ Trains a compact 1D-CNN for early pediatric bronchospasm risk detection
 outdoor environmental windows, and exports a standard ONNX opset-13 model
 to `models/twinkle_cnn.onnx` plus metadata to `models/model_meta.json`.
 
-STRICT 7-CHANNEL INPUT SCHEMA (NO BME680 / NO VOC / NO GAS RESISTANCE):
+STRICT 7-CHANNEL INPUT SCHEMA (3-SENSOR + OUTDOOR AIR ONLY):
   0: flex_norm      [0..1]   (A0 2.2-inch flex sensor chest expansion, prototype indicator)
   1: resp_rate      [bpm]    (estimated breathing rate from flex sensor)
   2: hr_bpm         [bpm]    (MAX30102 pulse/heart rate)

@@ -2,9 +2,9 @@
 Twinkle FastAPI Server & WebSocket Telemetry Hub (Qualcomm QRB2210 Linux MPU).
 
 Serves the Parent & Clinical Digital Twin Dashboard, fuses 2 Hz STM32U585
-sensor packets (or built-in demo simulator packets) with Open-Meteo /
-`air_cache.json`, runs 1D-CNN ONNX inference + 4-tier clinical zone rules,
-and pushes risk commands back to the MCU.
+sensor packets (over Arduino RouterBridge, UART Serial, or built-in simulator)
+with Open-Meteo / `air_cache.json`, runs 1D-CNN ONNX inference + 4-tier clinical
+zone rules, and pushes risk commands back to the MCU.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from .air_service import VALID_PROFILES, AirQualityService
 from .digital_twin import AGE_GROUPS, DigitalTwinEngine
 from .inference import BronchospasmCNNInference
-from .serial_bridge import McuSerialBridge, detect_serial_port
+from .serial_bridge import McuRouterBridge, McuSerialBridge, detect_serial_port
 from .simulator import VALID_SCENARIOS, PacketSimulator
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -78,26 +78,54 @@ class TwinkleRuntime:
 
         self.mode = mode or os.environ.get("TWINKLE_MODE", "auto")
         self.serial_port = serial_port or os.environ.get("TWINKLE_SERIAL_PORT")
+        self.router_bridge: Optional[McuRouterBridge] = None
         self.serial_bridge: Optional[McuSerialBridge] = None
+        self.sim_override = False
         self.ws_clients: Set[WebSocket] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._bg_task: Optional[asyncio.Task] = None
         self._air_task: Optional[asyncio.Task] = None
 
+    def _hardware_connected(self) -> bool:
+        return bool(
+            (self.router_bridge and self.router_bridge.connected)
+            or (self.serial_bridge and self.serial_bridge.connected)
+        )
+
+    def _hardware_mode_label(self) -> str:
+        if self.router_bridge and self.router_bridge.connected:
+            return "bridge:router"
+        if self.serial_bridge and self.serial_bridge.connected:
+            return f"serial:{self.serial_bridge.port}"
+        return "simulator"
+
     def start_background(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
-        use_serial = False
-        if self.mode in ("serial", "auto"):
+        use_hw = False
+
+        if self.mode in ("bridge", "auto"):
+            rb = McuRouterBridge(
+                on_packet=self._on_hw_packet,
+                on_breathing=self._on_mpu_breathing,
+            )
+            if rb.start():
+                self.router_bridge = rb
+                self.twin.set_source_mode("bridge:router")
+                self.twin.set_mcu_command_callback(rb.send_feedback)
+                use_hw = True
+
+        if not use_hw and self.mode in ("serial", "auto"):
             port = detect_serial_port(self.serial_port)
             if port:
-                bridge = McuSerialBridge(port=port, on_packet=self._on_serial_packet)
-                if bridge.start():
-                    self.serial_bridge = bridge
+                sb = McuSerialBridge(port=port, on_packet=self._on_hw_packet)
+                if sb.start():
+                    self.serial_bridge = sb
                     self.twin.set_source_mode(f"serial:{port}")
-                    self.twin.set_mcu_command_callback(bridge.send_feedback)
-                    use_serial = True
+                    self.twin.set_mcu_command_callback(sb.send_feedback)
+                    use_hw = True
 
-        if not use_serial:
+        if not use_hw:
+            self.sim_override = True
             self.twin.set_source_mode("simulator")
             self._bg_task = loop.create_task(self._sim_loop())
 
@@ -111,23 +139,49 @@ class TwinkleRuntime:
                     await task
                 except asyncio.CancelledError:
                     pass
+        if self.router_bridge is not None:
+            self.router_bridge.stop()
         if self.serial_bridge is not None:
             self.serial_bridge.stop()
 
-    def _on_serial_packet(self, pkt: Dict[str, Any]) -> None:
+    def _on_mpu_breathing(self, res: Any) -> None:
+        self.twin.set_mpu_breathing(res.rate_bpm, res.quality, res.reason)
+
+    def _on_hw_packet(self, pkt: Dict[str, Any]) -> None:
+        if self.sim_override:
+            return
+        self.twin.set_source_mode(self._hardware_mode_label())
         snap = self.twin.ingest_packet(pkt)
         snap["scenario"] = "hardware_live"
         if self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self.broadcast(snap), self._loop)
 
+    def set_sim_override(self, enable_sim: bool) -> Dict[str, Any]:
+        if enable_sim:
+            self.sim_override = True
+            self.twin.set_source_mode("simulator_replay" if self._hardware_connected() else "simulator")
+            if self._loop and not self._loop.is_closed() and (self._bg_task is None or self._bg_task.done()):
+                self._bg_task = self._loop.create_task(self._sim_loop())
+        else:
+            if self._hardware_connected():
+                self.sim_override = False
+                self.twin.set_source_mode(self._hardware_mode_label())
+                if self._bg_task is not None and not self._bg_task.done():
+                    self._bg_task.cancel()
+                    self._bg_task = None
+        return self.current_state()
+
     async def _sim_loop(self) -> None:
-        while True:
-            air = self.air_service.get_current()
-            pkt = self.simulator.next_packet(pm25=air.pm25, o3=air.o3, humidity=air.humidity)
-            snap = self.twin.ingest_packet(pkt)
-            snap["scenario"] = self.simulator.scenario
-            await self.broadcast(snap)
-            await asyncio.sleep(0.5)
+        try:
+            while self.sim_override:
+                air = self.air_service.get_current()
+                pkt = self.simulator.next_packet(pm25=air.pm25, o3=air.o3, humidity=air.humidity)
+                snap = self.twin.ingest_packet(pkt)
+                snap["scenario"] = self.simulator.scenario
+                await self.broadcast(snap)
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            pass
 
     async def _air_refresh_loop(self) -> None:
         while True:
@@ -148,9 +202,12 @@ class TwinkleRuntime:
 
     def current_state(self) -> Dict[str, Any]:
         snap = self.twin.get_snapshot()
-        snap["scenario"] = (
-            "hardware_live" if self.serial_bridge and self.serial_bridge.connected else self.simulator.scenario
-        )
+        if self._hardware_connected() and not self.sim_override:
+            snap["scenario"] = "hardware_live"
+        else:
+            snap["scenario"] = self.simulator.scenario
+        snap["hardware_connected"] = self._hardware_connected()
+        snap["sim_override"] = self.sim_override
         snap["available_profiles"] = list(VALID_PROFILES)
         snap["available_scenarios"] = list(VALID_SCENARIOS)
         return snap
@@ -168,7 +225,7 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
         finally:
             await rt.stop_background()
 
-    app = FastAPI(title="Twinkle Digital Twin", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="Twinkle Digital Twin", version="1.2.0", lifespan=lifespan)
     app.state.runtime = rt
 
     if STATIC_DIR.exists():
@@ -180,16 +237,23 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
 
     @app.get("/api/health")
     async def health() -> Dict[str, Any]:
+        pkts = 0
+        if rt.router_bridge and rt.router_bridge.connected:
+            pkts = rt.router_bridge.packets_received
+        elif rt.serial_bridge and rt.serial_bridge.connected:
+            pkts = rt.serial_bridge.packets_received
         return {
             "status": "ok",
             "project": "Twinkle",
             "hardware": "Arduino UNO Q (STM32U585 + QRB2210)",
-            "bme680_present": False,
-            "sensors": ["flex_a0", "max30102_i2c", "mpu6050_i2c"],
+            "sensors": ["flex_a0_10k", "max30102_i2c", "mpu6050_i2c"],
             "inference_backend": rt.inference.backend_name,
             "air_profile": rt.air_service.active_profile,
             "source_mode": rt.twin.get_snapshot().get("source_mode"),
+            "bridge_connected": bool(rt.router_bridge and rt.router_bridge.connected),
             "serial_connected": bool(rt.serial_bridge and rt.serial_bridge.connected),
+            "packets_received": pkts,
+            "sim_override": rt.sim_override,
         }
 
     @app.get("/api/state")
@@ -202,7 +266,9 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid profile: {profile_name}")
         reading = rt.air_service.set_profile(profile_name)
         snap = rt.twin.re_evaluate_latest()
-        snap["scenario"] = rt.simulator.scenario
+        snap["scenario"] = "hardware_live" if (rt._hardware_connected() and not rt.sim_override) else rt.simulator.scenario
+        snap["hardware_connected"] = rt._hardware_connected()
+        snap["sim_override"] = rt.sim_override
         await rt.broadcast(snap)
         return {"profile": reading.to_dict(), "state": snap}
 
@@ -211,14 +277,35 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
         if scenario_name not in VALID_SCENARIOS:
             raise HTTPException(status_code=400, detail=f"Invalid scenario: {scenario_name}")
         rt.simulator.set_scenario(scenario_name)
-        return {"scenario": scenario_name}
+        snap = rt.set_sim_override(True)
+        await rt.broadcast(snap)
+        return {"scenario": scenario_name, "sim_override": rt.sim_override}
+
+    @app.post("/api/mode/{mode_name}")
+    async def set_mode(mode_name: str) -> Dict[str, Any]:
+        if mode_name not in ("live", "sim"):
+            raise HTTPException(status_code=400, detail=f"Invalid mode: {mode_name}")
+        snap = rt.set_sim_override(mode_name == "sim")
+        await rt.broadcast(snap)
+        return snap
 
     @app.post("/api/settings/age_group/{age_group}")
     async def set_age_group(age_group: str) -> Dict[str, Any]:
         if age_group not in AGE_GROUPS:
             raise HTTPException(status_code=400, detail=f"Invalid age group: {age_group}")
         snap = rt.twin.set_age_group(age_group)
-        snap["scenario"] = rt.simulator.scenario
+        snap["scenario"] = "hardware_live" if (rt._hardware_connected() and not rt.sim_override) else rt.simulator.scenario
+        snap["hardware_connected"] = rt._hardware_connected()
+        snap["sim_override"] = rt.sim_override
+        await rt.broadcast(snap)
+        return snap
+
+    @app.post("/api/controls/calibrate")
+    async def calibrate_baseline() -> Dict[str, Any]:
+        snap = rt.twin.reset_baseline_calibration()
+        snap["scenario"] = "hardware_live" if (rt._hardware_connected() and not rt.sim_override) else rt.simulator.scenario
+        snap["hardware_connected"] = rt._hardware_connected()
+        snap["sim_override"] = rt.sim_override
         await rt.broadcast(snap)
         return snap
 
@@ -229,21 +316,27 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
             night_waking=payload.night_waking,
             yellow_gt_24h=payload.yellow_gt_24h,
         )
-        snap["scenario"] = rt.simulator.scenario
+        snap["scenario"] = "hardware_live" if (rt._hardware_connected() and not rt.sim_override) else rt.simulator.scenario
+        snap["hardware_connected"] = rt._hardware_connected()
+        snap["sim_override"] = rt.sim_override
         await rt.broadcast(snap)
         return snap
 
     @app.post("/api/controls/reliever")
     async def log_reliever() -> Dict[str, Any]:
         snap = rt.twin.log_reliever_puff()
-        snap["scenario"] = rt.simulator.scenario
+        snap["scenario"] = "hardware_live" if (rt._hardware_connected() and not rt.sim_override) else rt.simulator.scenario
+        snap["hardware_connected"] = rt._hardware_connected()
+        snap["sim_override"] = rt.sim_override
         await rt.broadcast(snap)
         return snap
 
     @app.post("/api/controls/reliever/clear")
     async def clear_reliever() -> Dict[str, Any]:
         snap = rt.twin.clear_reliever_puffs()
-        snap["scenario"] = rt.simulator.scenario
+        snap["scenario"] = "hardware_live" if (rt._hardware_connected() and not rt.sim_override) else rt.simulator.scenario
+        snap["hardware_connected"] = rt._hardware_connected()
+        snap["sim_override"] = rt.sim_override
         await rt.broadcast(snap)
         return snap
 
@@ -251,6 +344,8 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
     async def ingest_packet(packet: LockedSensorPacket) -> JSONResponse:
         snap = rt.twin.ingest_packet(packet.model_dump())
         snap["scenario"] = rt.simulator.scenario
+        snap["hardware_connected"] = rt._hardware_connected()
+        snap["sim_override"] = rt.sim_override
         await rt.broadcast(snap)
         return JSONResponse(snap)
 
