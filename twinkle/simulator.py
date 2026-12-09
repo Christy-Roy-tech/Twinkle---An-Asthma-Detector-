@@ -64,8 +64,8 @@ class PacketSimulator:
                 is_active = True
                 asymmetric = False
             elif sc == "early_bronchospasm":
-                rr = 39.0 + rng.gauss(0.0, 0.7)
-                hr = 134.0 + rng.gauss(0.0, 1.6)
+                rr = min(40.0, max(38.8, 39.4 + rng.gauss(0.0, 0.25)))
+                hr = 136.0 + rng.gauss(0.0, 1.4)
                 amp = 0.13
                 motion = max(0.01, 0.07 + rng.gauss(0.0, 0.02))
                 is_active = False

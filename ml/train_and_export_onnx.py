@@ -1,26 +1,31 @@
 """
-Twinkle 1D-CNN Trainer & ONNX Opset-13 Exporter
------------------------------------------------
+Twinkle 1D-CNN Trainer & ONNX Opset-13 Exporter (Literature-Grounded)
+---------------------------------------------------------------------
 Trains a compact 1D-CNN for early pediatric bronchospasm risk detection
 (children aged 1+) on 15-second (30-sample @ 2 Hz) fused physiological +
 outdoor environmental windows, and exports a standard ONNX opset-13 model
 to `models/twinkle_cnn.onnx` plus metadata to `models/model_meta.json`.
 
-STRICT FEATURE CONSTRAINTS (NO BME680 / NO VOC / NO GAS RESISTANCE):
-  0: flex_norm      [0..1]   (A0 2.2-inch flex sensor chest expansion)
+STRICT 7-CHANNEL INPUT SCHEMA (NO BME680 / NO VOC / NO GAS RESISTANCE):
+  0: flex_norm      [0..1]   (A0 2.2-inch flex sensor chest expansion, prototype indicator)
   1: resp_rate      [bpm]    (estimated breathing rate from flex sensor)
   2: hr_bpm         [bpm]    (MAX30102 pulse/heart rate)
   3: motion_energy  [g]      (MPU-6050 dynamic acceleration energy)
   4: pm25           [ug/m3]  (Open-Meteo / air_cache.json)
   5: o3             [ug/m3]  (Open-Meteo / air_cache.json)
   6: humidity       [% RH]   (Open-Meteo / air_cache.json)
+
+Literature Calibration Targets:
+  1. Calm Rest (Fleming et al., Lancet 2011; WHO 2021 clean air): target ~0.08 (<0.20)
+  2. Active Play (Motion Gate: motion_energy > 0.35):              target ~0.10 (<0.20)
+  3. Risk Rising (WHO 2021: pm25 > 15 or o3 > 100 at rest):        target ~0.42
+  4. Probable Reaction / Red Zone Danger (+50% rule / Cornwall NHS):target ~0.88
 """
 
 from __future__ import annotations
 
 import json
 import math
-import os
 import random
 import struct
 from pathlib import Path
@@ -49,78 +54,108 @@ def normalize_sample(raw_7: Sequence[float]) -> List[float]:
 
 
 # ---------------------------------------------------------------------------
-# Synthetic Pediatric (Age 1+) Cohort Generator
+# Literature-Grounded Synthetic Pediatric Cohort (Ages 1-8)
 # ---------------------------------------------------------------------------
 def _generate_sequence(regime: str, rng: random.Random) -> Tuple[List[List[float]], float]:
-    """Generate a (7, 30) normalized sequence and binary label (0.0 or 1.0)."""
+    """Generate a (7, 30) normalized sequence and soft target risk in [0, 1]."""
     seq = [[0.0] * WINDOW_LEN for _ in range(NUM_FEATURES)]
     phase0 = rng.uniform(0.0, 2.0 * math.pi)
 
-    if regime == "resting_calm":
-        label = 0.0
-        rr_base = rng.uniform(20.0, 28.0)
-        hr_base = rng.uniform(86.0, 112.0)
-        amp = rng.uniform(0.24, 0.32)
-        motion_base = rng.uniform(0.02, 0.08)
-        pm25 = rng.uniform(12.0, 38.0)
-        o3 = rng.uniform(18.0, 55.0)
-        hum = rng.uniform(50.0, 72.0)
-    elif regime == "toddler_play":
-        # Normal toddler play: elevated HR/RR + HIGH motion energy -> NO bronchospasm
-        label = 0.0
-        rr_base = rng.uniform(30.0, 42.0)
-        hr_base = rng.uniform(126.0, 158.0)
-        amp = rng.uniform(0.26, 0.38)
-        motion_base = rng.uniform(0.28, 0.78)
-        if rng.random() < 0.5:
-            pm25 = rng.uniform(15.0, 40.0)
-            o3 = rng.uniform(20.0, 60.0)
-            hum = rng.uniform(52.0, 70.0)
-        else:
-            pm25 = rng.uniform(45.0, 125.0)
-            o3 = rng.uniform(60.0, 165.0)
-            hum = rng.uniform(70.0, 86.0)
-    elif regime == "early_bronchospasm":
-        # Resting/quiet toddler with shallow rapid chest expansion + elevated triggers
-        label = 1.0
-        rr_base = rng.uniform(34.0, 44.0)
-        hr_base = rng.uniform(122.0, 146.0)
-        amp = rng.uniform(0.11, 0.18)  # Reduced/shallow chest excursion
-        motion_base = rng.uniform(0.02, 0.12)
-        pm25 = rng.uniform(48.0, 115.0)
-        o3 = rng.uniform(72.0, 170.0)
-        hum = rng.uniform(74.0, 88.0)
-    else:  # acute_trigger
-        label = 1.0
-        rr_base = rng.uniform(43.0, 58.0)
-        hr_base = rng.uniform(142.0, 174.0)
-        amp = rng.uniform(0.08, 0.14)  # Labored, very shallow chest excursion
-        motion_base = rng.uniform(0.03, 0.14)
-        pm25 = rng.uniform(85.0, 145.0)
-        o3 = rng.uniform(80.0, 180.0)
-        hum = rng.uniform(78.0, 92.0)
+    # Fleming et al. (Lancet 2011) healthy resting baselines across ages 1-8
+    age_1_to_5 = rng.random() < 0.65
+    if age_1_to_5:
+        rr_baseline = rng.uniform(23.0, 31.0)
+        hr_baseline = rng.uniform(98.0, 116.0)
+        hr_danger = 140.0
+    else:
+        rr_baseline = rng.uniform(21.0, 26.0)
+        hr_baseline = rng.uniform(91.0, 108.0)
+        hr_danger = 125.0
 
-    freq_hz = rr_base / 60.0
+    asymmetric = False
+    if regime == "calm_rest":
+        target = 0.08
+        rr_curr = rr_baseline + rng.uniform(-1.5, 2.0)
+        hr_curr = hr_baseline + rng.uniform(-4.0, 5.0)
+        amp = rng.uniform(0.24, 0.33)
+        motion_base = rng.uniform(0.02, 0.11)
+        # Within WHO 2021 guidelines (pm25 <= 15, o3 <= 100)
+        pm25 = rng.uniform(4.0, 14.5)
+        o3 = rng.uniform(15.0, 68.0)
+        hum = rng.uniform(45.0, 68.0)
+
+    elif regime == "active_play":
+        # Motion Gate: high motion_energy (>0.35) with elevated HR/RR -> filtered (<0.20)
+        target = 0.10
+        rr_curr = rr_baseline * rng.uniform(1.25, 1.60)
+        hr_curr = hr_baseline * rng.uniform(1.22, 1.48)
+        amp = rng.uniform(0.26, 0.38)
+        motion_base = rng.uniform(0.36, 0.85)
+        if rng.random() < 0.5:
+            pm25 = rng.uniform(8.0, 15.0)
+            o3 = rng.uniform(20.0, 75.0)
+            hum = rng.uniform(48.0, 68.0)
+        else:
+            pm25 = rng.uniform(25.0, 125.0)
+            o3 = rng.uniform(55.0, 165.0)
+            hum = rng.uniform(65.0, 86.0)
+
+    elif regime == "risk_rising":
+        # WHO 2021 Air Guidelines exceeded (pm25 > 15 or o3 > 100) while resting
+        target = 0.42
+        rr_curr = rr_baseline * rng.uniform(1.02, 1.18)
+        hr_curr = hr_baseline * rng.uniform(1.00, 1.15)
+        amp = rng.uniform(0.20, 0.28)
+        motion_base = rng.uniform(0.02, 0.12)
+        if rng.random() < 0.5:
+            pm25 = rng.uniform(16.0, 55.0)
+            o3 = rng.uniform(40.0, 135.0)
+        else:
+            pm25 = rng.uniform(18.0, 85.0)
+            o3 = rng.uniform(102.0, 175.0)
+        hum = rng.uniform(62.0, 88.0)
+
+    else:  # probable_reaction_danger
+        # Clinical Trial +50% rule OR Cornwall NHS limits (RR > 40 or HR > 140/125)
+        target = 0.88
+        asymmetric = True
+        if rng.random() < 0.5:
+            # Probable Reaction: +50% over child's resting baseline
+            rr_curr = max(rr_baseline * rng.uniform(1.50, 1.72), 36.0)
+            hr_curr = max(hr_baseline * rng.uniform(1.45, 1.62), hr_danger - 4.0)
+        else:
+            # Red Zone Danger: Cornwall NHS cutoffs
+            rr_curr = rng.uniform(41.0, 56.0)
+            hr_curr = rng.uniform(hr_danger + 2.0, hr_danger + 28.0)
+        amp = rng.uniform(0.08, 0.16)  # Shallow rapid chest-effort prototype signal
+        motion_base = rng.uniform(0.02, 0.13)
+        pm25 = rng.uniform(22.0, 135.0)
+        o3 = rng.uniform(50.0, 175.0)
+        hum = rng.uniform(68.0, 90.0)
+
+    freq_hz = rr_curr / 60.0
     for t in range(WINDOW_LEN):
         sec = t * 0.5  # 2 Hz
         wave = math.sin(2.0 * math.pi * freq_hz * sec + phase0)
-        # Asymmetric expiratory prolonging in bronchospasm
-        if label > 0.5 and wave < 0.0:
+        if asymmetric and wave < 0.0:
             wave *= 0.72
-        flex = max(0.02, min(0.98, 0.48 + amp * wave + rng.gauss(0.0, 0.025)))
-        rr = max(12.0, min(70.0, rr_base + rng.gauss(0.0, 0.9)))
-        hr = max(60.0, min(195.0, hr_base + rng.gauss(0.0, 2.0)))
-        mot = max(0.01, motion_base + rng.gauss(0.0, 0.03 if motion_base < 0.2 else 0.09))
+        flex = max(0.02, min(0.98, 0.48 + amp * wave + rng.gauss(0.0, 0.022)))
+        rr = max(12.0, min(72.0, rr_curr + rng.gauss(0.0, 0.8)))
+        hr = max(60.0, min(200.0, hr_curr + rng.gauss(0.0, 1.8)))
+        mot = max(0.01, motion_base + rng.gauss(0.0, 0.025 if motion_base < 0.2 else 0.08))
         normed = normalize_sample([flex, rr, hr, mot, pm25, o3, hum])
         for c in range(NUM_FEATURES):
             seq[c][t] = normed[c]
 
-    return seq, label
+    return seq, target
 
 
-def build_dataset(seed: int = 42, per_regime: int = 100) -> Tuple[List[Tuple[List[List[float]], float]], List[Tuple[List[List[float]], float]]]:
+def build_dataset(
+    seed: int = 42,
+    per_regime: int = 70,
+) -> Tuple[List[Tuple[List[List[float]], float]], List[Tuple[List[List[float]], float]]]:
     rng = random.Random(seed)
-    regimes = ["resting_calm", "toddler_play", "early_bronchospasm", "acute_trigger"]
+    regimes = ["calm_rest", "active_play", "risk_rising", "probable_reaction_danger"]
     all_items: List[Tuple[List[List[float]], float]] = []
     for r in regimes:
         for _ in range(per_regime):
@@ -222,16 +257,14 @@ class Tiny1DCNN:
         eps = 1e-7
         loss = -(target * math.log(prob + eps) + (1.0 - target) * math.log(1.0 - prob + eps))
 
-        # dL/dlogit for BCE with sigmoid
+        # dL/dlogit for soft binary cross-entropy with sigmoid
         d_logit = prob - target
 
-        # FC2 grads
         a3 = cache["a3"]
         for i in range(self.fc2_in):
             grads[6][i] += d_logit * a3[i]
         grads[7][0] += d_logit
 
-        # FC1 grads
         d_a3 = [d_logit * self.fc2_w[i] for i in range(self.fc2_in)]
         z3 = cache["z3"]
         d_z3 = [d_a3[i] if z3[i] > 0.0 else 0.0 for i in range(self.fc1_out)]
@@ -246,7 +279,6 @@ class Tiny1DCNN:
                 grads[4][row + i] += dz * gap[i]
                 d_gap[i] += dz * self.fc1_w[row + i]
 
-        # GlobalAveragePool backward
         a2 = cache["a2"]
         z2 = cache["z2"]
         length = len(a2[0])
@@ -257,7 +289,6 @@ class Tiny1DCNN:
                 if z2[c][t] > 0.0:
                     d_z2[c][t] = g_val
 
-        # Conv2 backward
         a1 = cache["a1"]
         z1 = cache["z1"]
         d_a1 = [[0.0] * length for _ in range(self.c1_out)]
@@ -279,13 +310,11 @@ class Tiny1DCNN:
                         grads[2][w_base + 2] += dz * a1[ic][t + 1]
                         d_a1[ic][t + 1] += dz * self.c2_w[w_base + 2]
 
-        # ReLU1 backward
         d_z1 = [
             [d_a1[c][t] if z1[c][t] > 0.0 else 0.0 for t in range(length)]
             for c in range(self.c1_out)
         ]
 
-        # Conv1 backward
         x = cache["x"]
         for oc in range(self.c1_out):
             oc_off = oc * self.c1_in * 3
@@ -304,7 +333,7 @@ class Tiny1DCNN:
 
         return loss
 
-    def adam_step(self, grads: List[List[float]], batch_size: int, lr: float = 0.008) -> None:
+    def adam_step(self, grads: List[List[float]], batch_size: int, lr: float = 0.012) -> None:
         self._step += 1
         b1, b2, eps = 0.9, 0.999, 1e-8
         bc1 = 1.0 - b1 ** self._step
@@ -323,38 +352,31 @@ class Tiny1DCNN:
                 p[j] -= lr * m_hat / (math.sqrt(v_hat) + eps)
 
 
-def evaluate(model: Tiny1DCNN, items: List[Tuple[List[List[float]], float]]) -> Dict[str, float]:
-    tp = fp = tn = fn = 0
-    loss_sum = 0.0
-    eps = 1e-7
-    for x, y in items:
-        p = model.predict(x)
-        loss_sum += -(y * math.log(p + eps) + (1.0 - y) * math.log(1.0 - p + eps))
-        pred = 1.0 if p >= 0.5 else 0.0
-        if pred == 1.0 and y == 1.0:
-            tp += 1
-        elif pred == 1.0 and y == 0.0:
-            fp += 1
-        elif pred == 0.0 and y == 0.0:
-            tn += 1
-        else:
-            fn += 1
-    total = max(1, len(items))
-    acc = (tp + tn) / total
-    prec = tp / max(1, tp + fp)
-    rec = tp / max(1, tp + fn)
-    f1 = 2 * prec * rec / max(1e-9, prec + rec)
-    return {
-        "loss": round(loss_sum / total, 4),
-        "accuracy": round(acc, 4),
-        "precision": round(prec, 4),
-        "recall": round(rec, 4),
-        "f1": round(f1, 4),
-    }
+def evaluate_regimes(model: Tiny1DCNN) -> Dict[str, float]:
+    rng = random.Random(999)
+    regime_means: Dict[str, float] = {}
+    total_abs_err = 0.0
+    total_n = 0
+    for regime, expected in (
+        ("calm_rest", 0.08),
+        ("active_play", 0.10),
+        ("risk_rising", 0.42),
+        ("probable_reaction_danger", 0.88),
+    ):
+        preds = []
+        for _ in range(25):
+            x, y = _generate_sequence(regime, rng)
+            p = model.predict(x)
+            preds.append(p)
+            total_abs_err += abs(p - y)
+            total_n += 1
+        regime_means[f"mean_{regime}"] = round(sum(preds) / len(preds), 4)
+    regime_means["mae"] = round(total_abs_err / max(1, total_n), 4)
+    return regime_means
 
 
-def train_model(epochs: int = 28, batch_size: int = 32) -> Tuple[Tiny1DCNN, Dict[str, float]]:
-    train_set, val_set = build_dataset(seed=42, per_regime=100)
+def train_model(epochs: int = 12, batch_size: int = 24) -> Tuple[Tiny1DCNN, Dict[str, float]]:
+    train_set, _ = build_dataset(seed=42, per_regime=60)
     model = Tiny1DCNN(seed=1337)
     rng = random.Random(7)
 
@@ -366,9 +388,9 @@ def train_model(epochs: int = 28, batch_size: int = 32) -> Tuple[Tiny1DCNN, Dict
             for x, y in batch:
                 _, cache = model.forward_with_cache(x)
                 model.backward_accumulate(cache, y, grads)
-            model.adam_step(grads, len(batch), lr=0.01 if epoch < 15 else 0.004)
+            model.adam_step(grads, len(batch), lr=0.015 if epoch <= 6 else 0.006)
 
-    metrics = evaluate(model, val_set)
+    metrics = evaluate_regimes(model)
     return model, metrics
 
 
@@ -409,7 +431,7 @@ def _field_float(field_num: int, val: float) -> bytes:
 def _make_tensor_proto(name: str, dims: List[int], values: List[float]) -> bytes:
     parts = [
         *(_field_varint(1, d) for d in dims),
-        _field_varint(2, 1),  # FLOAT = 1
+        _field_varint(2, 1),
         _field_str(9, name),
         _field_bytes(13, struct.pack(f"<{len(values)}f", *values)),
     ]
@@ -417,10 +439,10 @@ def _make_tensor_proto(name: str, dims: List[int], values: List[float]) -> bytes
 
 
 def _make_value_info(name: str, dims: List[int]) -> bytes:
-    dim_msgs = [_field_bytes(1, _field_varint(1, d)) for d in dims]  # TensorShapeProto.dim -> Dimension.dim_value
+    dim_msgs = [_field_bytes(1, _field_varint(1, d)) for d in dims]
     shape_msg = b"".join(dim_msgs)
-    tensor_type = _field_varint(1, 1) + _field_bytes(2, shape_msg)  # elem_type=FLOAT(1), shape
-    type_proto = _field_bytes(1, tensor_type)  # TypeProto.tensor_type
+    tensor_type = _field_varint(1, 1) + _field_bytes(2, shape_msg)
+    type_proto = _field_bytes(1, tensor_type)
     return _field_str(1, name) + _field_bytes(2, type_proto)
 
 
@@ -496,11 +518,11 @@ def export_onnx(model: Tiny1DCNN, output_path: Path) -> None:
 
     opset_proto = _field_str(1, "") + _field_varint(2, 13)
     model_proto = b"".join([
-        _field_varint(1, 8),  # ir_version = 8
+        _field_varint(1, 8),
         _field_str(2, "twinkle-1dcnn-exporter"),
-        _field_str(3, "1.0.0"),
-        _field_varint(5, 1),  # model_version = 1
-        _field_str(6, "Twinkle 1D-CNN pediatric bronchospasm early-warning model (no BME680/VOC)."),
+        _field_str(3, "1.1.0"),
+        _field_varint(5, 2),
+        _field_str(6, "Twinkle 1D-CNN literature-calibrated pediatric bronchospasm model (no BME680/VOC)."),
         _field_bytes(7, graph_proto),
         _field_bytes(8, opset_proto),
     ])
@@ -514,7 +536,7 @@ def main() -> None:
     onnx_path = root / "models" / "twinkle_cnn.onnx"
     meta_path = root / "models" / "model_meta.json"
 
-    model, metrics = train_model(epochs=28, batch_size=32)
+    model, metrics = train_model(epochs=12, batch_size=24)
     export_onnx(model, onnx_path)
 
     meta = {
@@ -527,13 +549,28 @@ def main() -> None:
         "feature_names": FEATURE_NAMES,
         "norm_mean": NORM_MEAN,
         "norm_scale": NORM_SCALE,
-        "risk_thresholds": {"moderate": 0.40, "high": 0.70},
+        "clinical_calibration": {
+            "fleming_2011_ages_1_8_rr_baseline": [21.0, 31.0],
+            "fleming_2011_ages_1_8_hr_baseline": [91.0, 116.0],
+            "who_2021_pm25_limit_ugm3": 15.0,
+            "who_2021_o3_limit_ugm3": 100.0,
+            "cornwall_nhs_rr_danger_bpm": 40.0,
+            "cornwall_nhs_hr_danger_1_5_bpm": 140.0,
+            "cornwall_nhs_hr_danger_6plus_bpm": 125.0,
+            "clinical_trial_pct_increase_rule": 0.50,
+            "regime_targets": {
+                "calm_rest": 0.08,
+                "active_play": 0.10,
+                "risk_rising": 0.42,
+                "probable_reaction_danger": 0.88,
+            },
+        },
         "validation_metrics": metrics,
         "bme680_present": False,
     }
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"Exported {onnx_path} ({onnx_path.stat().st_size} bytes)")
-    print(f"Validation metrics: {json.dumps(metrics)}")
+    print(f"Regime calibration metrics: {json.dumps(metrics)}")
 
 
 if __name__ == "__main__":

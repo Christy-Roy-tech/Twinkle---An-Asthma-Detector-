@@ -36,16 +36,34 @@
     50.0,
     15.0
   ],
-  "risk_thresholds": {
-    "moderate": 0.4,
-    "high": 0.7
+  "clinical_calibration": {
+    "fleming_2011_ages_1_8_rr_baseline": [
+      21.0,
+      31.0
+    ],
+    "fleming_2011_ages_1_8_hr_baseline": [
+      91.0,
+      116.0
+    ],
+    "who_2021_pm25_limit_ugm3": 15.0,
+    "who_2021_o3_limit_ugm3": 100.0,
+    "cornwall_nhs_rr_danger_bpm": 40.0,
+    "cornwall_nhs_hr_danger_1_5_bpm": 140.0,
+    "cornwall_nhs_hr_danger_6plus_bpm": 125.0,
+    "clinical_trial_pct_increase_rule": 0.5,
+    "regime_targets": {
+      "calm_rest": 0.08,
+      "active_play": 0.1,
+      "risk_rising": 0.42,
+      "probable_reaction_danger": 0.88
+    }
   },
   "validation_metrics": {
-    "loss": 0.0,
-    "accuracy": 1.0,
-    "precision": 1.0,
-    "recall": 1.0,
-    "f1": 1.0
+    "mean_calm_rest": 0.0872,
+    "mean_active_play": 0.1026,
+    "mean_risk_rising": 0.3938,
+    "mean_probable_reaction_danger": 0.8838,
+    "mae": 0.0306
   },
   "bme680_present": false
 }
