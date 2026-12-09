@@ -1,12 +1,17 @@
 """
-Twinkle Pediatric Bronchospasm Digital Twin Engine.
+Twinkle Pediatric Bronchospasm Digital Twin & 4-Tier Clinical Zone Engine.
 
-Fuses 2 Hz MCU physiological packets (`flex_norm`, `resp_rate`, `hr_bpm`,
-`motion_energy`, `is_active`) with outdoor air quality & weather (`pm25`,
-`o3`, `humidity`) from Open-Meteo / `air_cache.json`, executes the 1D-CNN
-ONNX model over a 15-second (30-sample) window, filters out normal toddler
-play motion artifacts, manages parent alerts, and generates MCU risk-state
-commands for the Arduino UNO Q 8x13 LED matrix and RGB status LEDs.
+Aligns the 7-channel 1D-CNN ONNX model with literature-backed pediatric asthma
+thresholds:
+  - Fleming et al. (Lancet 2011): Age-stratified healthy resting baselines (1-8y)
+  - WHO 2021 Air Quality Guidelines: PM2.5 > 15 ug/m3 or O3 > 100 ug/m3
+  - Clinical Trial +50% Rule: >= 50% rise above 60s resting baseline (Yellow Zone)
+  - Cornwall NHS Limits: RR > 40 bpm; HR > 140 bpm (1-5y) or > 125 bpm (6+y)
+  - US EPA / Salbutamol Rescue Tracking: 20-min HR grace + <4h frequency alert
+
+Strict 7-channel input schema (`flex_norm`, `resp_rate`, `hr_bpm`, `motion_energy`,
+`pm25`, `o3`, `humidity`) and 9-field STM32 JSON packets remain 100% intact with
+NO BME680 or VOC fields.
 """
 
 from __future__ import annotations
@@ -33,11 +38,35 @@ LOCKED_PACKET_KEYS = (
     "humidity",
 )
 
+AGE_GROUPS = {
+    "1-5": {
+        "label": "1-5 yrs",
+        "default_rr": 26.0,
+        "default_hr": 106.0,
+        "hr_danger_bpm": 140.0,
+        "rr_danger_bpm": 40.0,
+    },
+    "6+": {
+        "label": "6+ yrs",
+        "default_rr": 22.0,
+        "default_hr": 94.0,
+        "hr_danger_bpm": 125.0,
+        "rr_danger_bpm": 40.0,
+    },
+}
+
+WHO_PM25_LIMIT = 15.0
+WHO_O3_LIMIT = 100.0
+COLD_AIR_TEMP_C = 26.0
+SALBUTAMOL_GRACE_S = 20 * 60       # 20-minute HR-tachycardia grace window
+SALBUTAMOL_FREQUENT_S = 4 * 3600   # Warn / Red Zone if >= 2 puffs in < 4 hours
+
 
 @dataclass
 class AlertEvent:
     alert_id: int
     timestamp_utc: str
+    zone: str
     risk_state: str
     risk_score: float
     title: str
@@ -48,6 +77,7 @@ class AlertEvent:
         return {
             "alert_id": self.alert_id,
             "timestamp_utc": self.timestamp_utc,
+            "zone": self.zone,
             "risk_state": self.risk_state,
             "risk_score": round(self.risk_score, 3),
             "title": self.title,
@@ -66,8 +96,6 @@ class UnoQLinuxLedController:
     def set_risk_color(self, risk_state: str, play_filtered: bool) -> None:
         if not self._available:
             return
-        # On UNO Q Debian, user RGB LEDs live under /sys/class/leds/red:user, green:user, blue:user
-        # (names vary across BSP revisions; write safely if matching paths exist).
         targets = {
             "LOW": (0, 128, 0),
             "MODERATE": (180, 110, 0),
@@ -86,7 +114,7 @@ class UnoQLinuxLedController:
 
 
 class DigitalTwinEngine:
-    """Stateful 2 Hz pediatric digital twin for children aged 1+."""
+    """Stateful 2 Hz pediatric digital twin with 4-tier clinical zone rules."""
 
     def __init__(
         self,
@@ -99,12 +127,22 @@ class DigitalTwinEngine:
         self._lock = threading.Lock()
         self._window: Deque[List[float]] = deque(maxlen=inference.window_len)
         self._raw_history: Deque[Dict[str, Any]] = deque(maxlen=history_len)
-        self._flex_recent: Deque[float] = deque(maxlen=10)  # 5 s @ 2 Hz
+        self._flex_recent: Deque[float] = deque(maxlen=10)
+
+        # 60-second calibrated resting baseline (120 samples @ 2 Hz)
+        self._age_group = "1-5"
+        self._baseline_rr_buf: Deque[float] = deque(maxlen=120)
+        self._baseline_hr_buf: Deque[float] = deque(maxlen=120)
+
+        # Parent Quick-Check controls
+        self._cold_symptoms = False
+        self._night_waking = False
+        self._yellow_gt_24h = False
+        self._salbutamol_puffs: List[float] = []
+
         self._alerts: Deque[AlertEvent] = deque(maxlen=25)
         self._alert_seq = 0
-        self._consecutive_moderate = 0
-        self._consecutive_high = 0
-        self._last_alert_state = "LOW"
+        self._last_alert_zone = "GREEN"
         self._last_state: Optional[Dict[str, Any]] = None
         self._source_mode = "simulator"
         self._linux_leds = UnoQLinuxLedController()
@@ -118,6 +156,65 @@ class DigitalTwinEngine:
         with self._lock:
             self._mcu_command_callback = cb
 
+    def set_age_group(self, age_group: str) -> Dict[str, Any]:
+        if age_group not in AGE_GROUPS:
+            raise ValueError(f"Unsupported age group '{age_group}'. Expected '1-5' or '6+'.")
+        with self._lock:
+            self._age_group = age_group
+            self._baseline_rr_buf.clear()
+            self._baseline_hr_buf.clear()
+        return self.re_evaluate_latest()
+
+    def set_toggles(
+        self,
+        cold_symptoms: Optional[bool] = None,
+        night_waking: Optional[bool] = None,
+        yellow_gt_24h: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if cold_symptoms is not None:
+                self._cold_symptoms = bool(cold_symptoms)
+            if night_waking is not None:
+                self._night_waking = bool(night_waking)
+            if yellow_gt_24h is not None:
+                self._yellow_gt_24h = bool(yellow_gt_24h)
+        return self.re_evaluate_latest()
+
+    def log_reliever_puff(self, now_epoch_s: Optional[float] = None) -> Dict[str, Any]:
+        ts = now_epoch_s if now_epoch_s is not None else time.time()
+        with self._lock:
+            self._salbutamol_puffs.append(ts)
+            # Keep last 24h of puff timestamps
+            cutoff = ts - 24 * 3600
+            self._salbutamol_puffs = [t for t in self._salbutamol_puffs if t >= cutoff]
+        return self.re_evaluate_latest()
+
+    def clear_reliever_puffs(self) -> Dict[str, Any]:
+        with self._lock:
+            self._salbutamol_puffs.clear()
+        return self.re_evaluate_latest()
+
+    def re_evaluate_latest(self) -> Dict[str, Any]:
+        with self._lock:
+            pkt = dict(self._last_state["packet"]) if self._last_state else None
+        if pkt is None:
+            return self.get_snapshot()
+        return self.ingest_packet(pkt)
+
+    def _reliever_status_unlocked(self, now_s: float) -> Dict[str, Any]:
+        recent_4h = [t for t in self._salbutamol_puffs if (now_s - t) < SALBUTAMOL_FREQUENT_S]
+        last_puff = self._salbutamol_puffs[-1] if self._salbutamol_puffs else None
+        grace_rem = max(0.0, SALBUTAMOL_GRACE_S - (now_s - last_puff)) if last_puff is not None else 0.0
+        grace_active = grace_rem > 0.0
+        frequent_warning = len(recent_4h) >= 2
+        return {
+            "puff_count_4h": len(recent_4h),
+            "last_puff_epoch_s": round(last_puff, 1) if last_puff is not None else None,
+            "grace_active": grace_active,
+            "grace_remaining_s": int(round(grace_rem)),
+            "frequent_warning": frequent_warning,
+        }
+
     def validate_and_fuse_packet(self, raw_packet: Dict[str, Any]) -> Dict[str, Any]:
         """Validate locked 9-field schema and fuse with live/cached outdoor air."""
         air = self._air.get_current()
@@ -129,7 +226,6 @@ class DigitalTwinEngine:
         is_active = bool(raw_packet.get("is_active", False))
         ts_ms = int(raw_packet.get("ts_ms", int(time.time() * 1000) % 86400000))
 
-        # Fuse outdoor Open-Meteo / air_cache.json profile
         return {
             "ts_ms": ts_ms,
             "flex_norm": round(flex_norm, 3),
@@ -143,9 +239,10 @@ class DigitalTwinEngine:
         }
 
     def ingest_packet(self, raw_packet: Dict[str, Any]) -> Dict[str, Any]:
-        """Process one ~2 Hz packet, run 1D-CNN + play filter, and update twin state."""
+        """Process one ~2 Hz packet through 1D-CNN + clinical 4-zone rules."""
         fused = self.validate_and_fuse_packet(raw_packet)
         air = self._air.get_current()
+        now_s = time.time()
 
         raw_vec = [
             fused["flex_norm"],
@@ -159,97 +256,182 @@ class DigitalTwinEngine:
         norm_vec = self._inference.normalize_sample(raw_vec)
 
         with self._lock:
+            age_cfg = AGE_GROUPS[self._age_group]
+            hr_danger_bpm = float(age_cfg["hr_danger_bpm"])
+            rr_danger_bpm = float(age_cfg["rr_danger_bpm"])
+
             self._flex_recent.append(fused["flex_norm"])
             self._window.append(norm_vec)
 
-            # Pad initial startup buffer by repeating earliest frame until 30 frames collected
             padded = list(self._window)
             while len(padded) < self._inference.window_len:
                 padded.insert(0, padded[0])
 
-            # Transpose (30, 7) -> (7, 30) for 1D-CNN
             channels = [[padded[t][c] for t in range(self._inference.window_len)] for c in range(7)]
             raw_cnn_score = self._inference.predict_window(channels)
 
-            # Toddler Play Motion Filter
-            play_filtered = bool(fused["is_active"] or fused["motion_energy"] >= 0.22)
-            if play_filtered:
-                # Attenuate false alarms caused by active toddler play
-                calibrated_score = min(raw_cnn_score, 0.28)
-            else:
-                calibrated_score = raw_cnn_score
+            # Motion Gate (active play filter)
+            play_filtered = bool(fused["is_active"] or fused["motion_energy"] > 0.35)
+            reliever = self._reliever_status_unlocked(now_s)
+            grace_active = bool(reliever["grace_active"])
 
-            # Risk tier classification
-            if calibrated_score >= 0.70:
+            # Update 60-second resting baseline only during calm resting samples
+            if (
+                not play_filtered
+                and not grace_active
+                and fused["resp_rate"] <= 34.0
+                and fused["hr_bpm"] <= (hr_danger_bpm - 12.0)
+            ):
+                self._baseline_rr_buf.append(fused["resp_rate"])
+                self._baseline_hr_buf.append(fused["hr_bpm"])
+
+            if len(self._baseline_rr_buf) >= 6:
+                baseline_rr = sum(self._baseline_rr_buf) / len(self._baseline_rr_buf)
+                baseline_hr = sum(self._baseline_hr_buf) / len(self._baseline_hr_buf)
+            else:
+                baseline_rr = float(age_cfg["default_rr"])
+                baseline_hr = float(age_cfg["default_hr"])
+
+            rr_pct_delta = ((fused["resp_rate"] - baseline_rr) / max(1.0, baseline_rr)) * 100.0
+            hr_pct_delta = ((fused["hr_bpm"] - baseline_hr) / max(1.0, baseline_hr)) * 100.0
+
+            # Evaluate 4-tier Clinical Zone triggers
+            reasons: List[str] = []
+
+            red_rr = (not play_filtered) and (fused["resp_rate"] > rr_danger_bpm)
+            red_hr = (not play_filtered) and (not grace_active) and (fused["hr_bpm"] > hr_danger_bpm)
+            red_y24 = self._yellow_gt_24h
+            red_reliever = bool(reliever["frequent_warning"])
+
+            yellow_rr50 = (not play_filtered) and (fused["resp_rate"] >= baseline_rr * 1.50)
+            yellow_hr50 = (not play_filtered) and (not grace_active) and (fused["hr_bpm"] >= baseline_hr * 1.50)
+            yellow_symptoms = self._cold_symptoms or self._night_waking
+            yellow_cnn = (not play_filtered) and (raw_cnn_score >= 0.68)
+
+            who_pm25 = fused["pm25"] > WHO_PM25_LIMIT
+            who_o3 = fused["o3"] > WHO_O3_LIMIT
+            cold_air = air.temp_c < COLD_AIR_TEMP_C
+
+            if red_rr or red_hr or red_y24 or red_reliever:
+                zone = "RED_ZONE"
                 risk_state = "HIGH"
-            elif calibrated_score >= 0.40:
+                calibrated_score = max(raw_cnn_score, 0.88)
+                if red_rr:
+                    reasons.append(f"Resting RR {fused['resp_rate']} > {int(rr_danger_bpm)} bpm (Cornwall NHS limit)")
+                if red_hr:
+                    reasons.append(f"Resting HR {fused['hr_bpm']} > {int(hr_danger_bpm)} bpm ({age_cfg['label']} limit)")
+                if red_y24:
+                    reasons.append("Yellow Zone persisting > 24 hours")
+                if red_reliever:
+                    reasons.append("Salbutamol reliever used >= 2 times in < 4 hours")
+            elif yellow_rr50 or yellow_hr50 or yellow_symptoms or yellow_cnn:
+                zone = "YELLOW_ZONE"
                 risk_state = "MODERATE"
+                calibrated_score = max(min(raw_cnn_score, 0.84), 0.62)
+                if yellow_rr50:
+                    reasons.append(f"Resting RR +{rr_pct_delta:.0f}% over 60s baseline (>= +50% rule)")
+                if yellow_hr50:
+                    reasons.append(f"Resting HR +{hr_pct_delta:.0f}% over 60s baseline (>= +50% rule)")
+                if self._cold_symptoms:
+                    reasons.append("Parent logged Cold Symptoms")
+                if self._night_waking:
+                    reasons.append("Parent logged Night Waking")
+                if yellow_cnn and not (yellow_rr50 or yellow_hr50 or yellow_symptoms):
+                    reasons.append("1D-CNN detected shallow/rapid chest-effort prototype pattern")
+            elif who_pm25 or who_o3:
+                zone = "RISK_RISING"
+                risk_state = "MODERATE"
+                calibrated_score = max(min(raw_cnn_score, 0.55), 0.40)
+                if who_pm25:
+                    reasons.append(f"PM2.5 {fused['pm25']} > {int(WHO_PM25_LIMIT)} ug/m3 (WHO 2021)")
+                if who_o3:
+                    reasons.append(f"Ozone {fused['o3']} > {int(WHO_O3_LIMIT)} ug/m3 (WHO 2021)")
+                if cold_air:
+                    reasons.append(f"Cold-air sensitivity ({air.temp_c:.1f} C < 26 C)")
             else:
+                zone = "GREEN"
                 risk_state = "LOW"
+                calibrated_score = min(raw_cnn_score, 0.19) if play_filtered else min(raw_cnn_score, 0.34)
+                if play_filtered:
+                    reasons.append("Motion gate active: toddler play elevated vitals suppressed")
+                elif grace_active:
+                    reasons.append("20-min Salbutamol HR grace active; breathing baseline calm")
+                else:
+                    reasons.append("Within Fleming resting baseline and WHO 2021 air guidelines")
 
-            # Chest excursion & environmental trigger indices
             chest_excursion = (
                 max(self._flex_recent) - min(self._flex_recent) if len(self._flex_recent) >= 2 else 0.30
             )
             env_load = min(
                 1.0,
-                0.45 * (fused["pm25"] / 125.0)
+                0.50 * (fused["pm25"] / 75.0)
                 + 0.35 * (fused["o3"] / 150.0)
-                + 0.20 * (max(0.0, fused["humidity"] - 50.0) / 40.0),
+                + 0.15 * (max(0.0, fused["humidity"] - 50.0) / 40.0),
             )
 
-            # Debounced parent alerting
-            if risk_state == "HIGH":
-                self._consecutive_high += 1
-                self._consecutive_moderate += 1
-            elif risk_state == "MODERATE":
-                self._consecutive_high = 0
-                self._consecutive_moderate += 1
-            else:
-                self._consecutive_high = 0
-                self._consecutive_moderate = 0
-                self._last_alert_state = "LOW"
-
-            if not play_filtered:
-                if self._consecutive_high >= 4 and self._last_alert_state != "HIGH":
-                    self._push_alert(
-                        "HIGH",
-                        calibrated_score,
-                        "High Bronchospasm Risk Detected",
-                        (
-                            f"Resting tachypnea ({fused['resp_rate']} bpm), elevated HR ({fused['hr_bpm']} bpm), "
-                            f"and shallow chest expansion under outdoor triggers (PM2.5 {fused['pm25']}, O3 {fused['o3']}). "
-                            "Check child immediately and follow your pediatric asthma action plan."
-                        ),
-                    )
-                    self._last_alert_state = "HIGH"
-                elif (
-                    self._consecutive_moderate >= 6
-                    and self._last_alert_state not in ("MODERATE", "HIGH")
-                ):
-                    self._push_alert(
-                        "MODERATE",
-                        calibrated_score,
-                        "Early Airway Stress Pattern",
-                        (
-                            f"Subtle rise in breathing rate ({fused['resp_rate']} bpm) while resting "
-                            f"with elevated outdoor air triggers (PM2.5 {fused['pm25']}, Humidity {fused['humidity']}%). "
-                            "Move indoors, hydrate, and monitor closely."
-                        ),
-                    )
-                    self._last_alert_state = "MODERATE"
+            # Alert generation on zone escalation
+            if zone == "RED_ZONE" and self._last_alert_zone != "RED_ZONE":
+                self._push_alert(
+                    "RED_ZONE",
+                    "HIGH",
+                    calibrated_score,
+                    "RED ZONE DANGER — Seek Urgent Clinical Assessment",
+                    "; ".join(reasons)
+                    + ". Check for <92% SpO2, blue/grey lips, or trouble speaking/feeding.",
+                )
+            elif zone == "YELLOW_ZONE" and self._last_alert_zone not in ("YELLOW_ZONE", "RED_ZONE"):
+                self._push_alert(
+                    "YELLOW_ZONE",
+                    "MODERATE",
+                    calibrated_score,
+                    "YELLOW ZONE — Probable Airway Reaction",
+                    "; ".join(reasons) + ". Follow your child's Yellow Zone asthma action plan.",
+                )
+            elif zone == "RISK_RISING" and self._last_alert_zone == "GREEN":
+                self._push_alert(
+                    "RISK_RISING",
+                    "MODERATE",
+                    calibrated_score,
+                    "Risk Rising — Outdoor Air Triggers Elevated",
+                    "; ".join(reasons) + ". Keep child indoors with clean air and monitor baseline.",
+                )
+            self._last_alert_zone = zone
 
             mcu_cmd = f"RISK:{risk_state}"
             env_cmd = f"ENV:{fused['pm25']:.1f},{fused['o3']:.1f},{fused['humidity']:.1f}"
 
             entry = {
                 "packet": fused,
+                "zone": zone,
                 "risk_score": round(calibrated_score, 4),
                 "raw_cnn_score": round(raw_cnn_score, 4),
                 "risk_state": risk_state,
+                "zone_reasons": reasons,
                 "play_filtered": play_filtered,
                 "chest_excursion": round(chest_excursion, 3),
                 "env_trigger_load": round(env_load, 3),
+                "age_group": self._age_group,
+                "limits": {
+                    "rr_danger_bpm": rr_danger_bpm,
+                    "hr_danger_bpm": hr_danger_bpm,
+                    "who_pm25_limit": WHO_PM25_LIMIT,
+                    "who_o3_limit": WHO_O3_LIMIT,
+                    "cold_air_temp_c": COLD_AIR_TEMP_C,
+                },
+                "baseline": {
+                    "rr_bpm": round(baseline_rr, 1),
+                    "hr_bpm": round(baseline_hr, 1),
+                    "rr_pct_delta": round(rr_pct_delta, 1),
+                    "hr_pct_delta": round(hr_pct_delta, 1),
+                    "samples_collected": len(self._baseline_rr_buf),
+                    "samples_target": 120,
+                },
+                "toggles": {
+                    "cold_symptoms": self._cold_symptoms,
+                    "night_waking": self._night_waking,
+                    "yellow_gt_24h": self._yellow_gt_24h,
+                },
+                "reliever": reliever,
                 "air": air.to_dict(),
                 "location": self._air.location,
                 "mcu_command": mcu_cmd,
@@ -270,6 +452,7 @@ class DigitalTwinEngine:
                     "is_active": fused["is_active"],
                     "risk_score": entry["risk_score"],
                     "risk_state": risk_state,
+                    "zone": zone,
                 }
             )
             self._last_state = entry
@@ -283,12 +466,13 @@ class DigitalTwinEngine:
                 pass
         return self.get_snapshot()
 
-    def _push_alert(self, risk_state: str, score: float, title: str, message: str) -> None:
+    def _push_alert(self, zone: str, risk_state: str, score: float, title: str, message: str) -> None:
         self._alert_seq += 1
         self._alerts.appendleft(
             AlertEvent(
                 alert_id=self._alert_seq,
                 timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                zone=zone,
                 risk_state=risk_state,
                 risk_score=score,
                 title=title,
@@ -308,6 +492,9 @@ class DigitalTwinEngine:
 
     def get_snapshot(self) -> Dict[str, Any]:
         with self._lock:
+            air = self._air.get_current()
+            age_cfg = AGE_GROUPS[self._age_group]
+            reliever = self._reliever_status_unlocked(time.time())
             state = dict(self._last_state) if self._last_state else {
                 "packet": {
                     "ts_ms": 0,
@@ -316,20 +503,44 @@ class DigitalTwinEngine:
                     "hr_bpm": 98.0,
                     "motion_energy": 0.05,
                     "is_active": False,
-                    "pm25": self._air.get_current().pm25,
-                    "o3": self._air.get_current().o3,
-                    "humidity": self._air.get_current().humidity,
+                    "pm25": air.pm25,
+                    "o3": air.o3,
+                    "humidity": air.humidity,
                 },
-                "risk_score": 0.05,
-                "raw_cnn_score": 0.05,
+                "zone": "GREEN",
+                "risk_score": 0.08,
+                "raw_cnn_score": 0.08,
                 "risk_state": "LOW",
+                "zone_reasons": ["Initializing 60-second resting baseline"],
                 "play_filtered": False,
                 "chest_excursion": 0.30,
                 "env_trigger_load": 0.20,
-                "air": self._air.get_current().to_dict(),
+                "age_group": self._age_group,
+                "limits": {
+                    "rr_danger_bpm": age_cfg["rr_danger_bpm"],
+                    "hr_danger_bpm": age_cfg["hr_danger_bpm"],
+                    "who_pm25_limit": WHO_PM25_LIMIT,
+                    "who_o3_limit": WHO_O3_LIMIT,
+                    "cold_air_temp_c": COLD_AIR_TEMP_C,
+                },
+                "baseline": {
+                    "rr_bpm": age_cfg["default_rr"],
+                    "hr_bpm": age_cfg["default_hr"],
+                    "rr_pct_delta": 0.0,
+                    "hr_pct_delta": 0.0,
+                    "samples_collected": 0,
+                    "samples_target": 120,
+                },
+                "toggles": {
+                    "cold_symptoms": self._cold_symptoms,
+                    "night_waking": self._night_waking,
+                    "yellow_gt_24h": self._yellow_gt_24h,
+                },
+                "reliever": reliever,
+                "air": air.to_dict(),
                 "location": self._air.location,
                 "mcu_command": "RISK:LOW",
-                "env_command": "ENV:32.0,28.0,65.0",
+                "env_command": f"ENV:{air.pm25:.1f},{air.o3:.1f},{air.humidity:.1f}",
                 "inference_backend": self._inference.backend_name,
                 "source_mode": self._source_mode,
                 "window_fill": 0,

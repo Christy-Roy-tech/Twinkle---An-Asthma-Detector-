@@ -3,9 +3,9 @@ Outdoor Air Quality & Weather Service (Open-Meteo + air_cache.json fallback).
 
 STRICT CONSTRAINT:
   - NO BME680 sensor, NO indoor VOC, NO gas resistance fields.
-  - Exclusively provides outdoor `pm25`, `o3`, and `humidity` from Open-Meteo
-    or the offline `air_cache.json` profiles (`live_or_cached`, `clean`,
-    `high_trigger`), leaving `air_cache.json` strictly read-only.
+  - Exclusively provides outdoor `pm25`, `o3`, `humidity` (and `temp_c` context)
+    from Open-Meteo or the offline `air_cache.json` profiles (`live_or_cached`,
+    `clean`, `high_trigger`), leaving `air_cache.json` strictly read-only.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ class AirReading:
     pm25: float
     o3: float
     humidity: float
+    temp_c: float
     source: str
     profile: str
     updated_epoch_s: float
@@ -35,6 +36,8 @@ class AirReading:
             "pm25": round(self.pm25, 2),
             "o3": round(self.o3, 2),
             "humidity": round(self.humidity, 2),
+            "temp_c": round(self.temp_c, 1),
+            "cold_air_risk": self.temp_c < 26.0,
             "source": self.source,
             "profile": self.profile,
             "updated_epoch_s": round(self.updated_epoch_s, 3),
@@ -64,9 +67,9 @@ class AirQualityService:
     def _load_cache_readonly(self) -> None:
         if not self._cache_path.exists():
             self._profiles = {
-                "live_or_cached": {"pm25": 34.0, "o3": 30.0, "humidity": 70.0, "source": "builtin-fallback"},
-                "clean": {"pm25": 18.0, "o3": 22.0, "humidity": 58.0, "source": "preset-clean"},
-                "high_trigger": {"pm25": 125.0, "o3": 88.0, "humidity": 82.0, "source": "preset-high-trigger"},
+                "live_or_cached": {"pm25": 34.0, "o3": 30.0, "humidity": 70.0, "temp_c": 29.5, "source": "builtin-fallback"},
+                "clean": {"pm25": 18.0, "o3": 22.0, "humidity": 58.0, "temp_c": 27.5, "source": "preset-clean"},
+                "high_trigger": {"pm25": 125.0, "o3": 88.0, "humidity": 82.0, "temp_c": 31.0, "source": "preset-high-trigger"},
             }
             return
 
@@ -80,6 +83,7 @@ class AirQualityService:
                     "pm25": float(p.get("pm25", 32.0)),
                     "o3": float(p.get("o3", 28.0)),
                     "humidity": float(p.get("humidity", 65.0)),
+                    "temp_c": float(p.get("temp_c", 28.0)),
                     "source": str(p.get("source", f"cached-{key}")),
                 }
 
@@ -114,6 +118,7 @@ class AirQualityService:
                 pm25=float(p["pm25"]),
                 o3=float(p["o3"]),
                 humidity=float(p["humidity"]),
+                temp_c=float(p.get("temp_c", 28.0)),
                 source=str(p["source"]),
                 profile=prof_name,
                 updated_epoch_s=self._last_live_attempt_s or time.time(),
@@ -136,7 +141,7 @@ class AirQualityService:
         )
         wx_url = (
             f"https://api.open-meteo.com/v1/forecast"
-            f"?latitude={lat}&longitude={lon}&current=relative_humidity_2m"
+            f"?latitude={lat}&longitude={lon}&current=relative_humidity_2m,temperature_2m"
         )
         try:
             with urllib.request.urlopen(aq_url, timeout=4) as r1:
@@ -149,6 +154,7 @@ class AirQualityService:
                     "pm25": float(aq.get("pm2_5", cached.get("pm25", 32.0))),
                     "o3": float(aq.get("ozone", cached.get("o3", 28.0))),
                     "humidity": float(wx.get("relative_humidity_2m", cached.get("humidity", 68.0))),
+                    "temp_c": float(wx.get("temperature_2m", cached.get("temp_c", 28.0))),
                     "source": "open-meteo-live",
                 }
         except Exception:

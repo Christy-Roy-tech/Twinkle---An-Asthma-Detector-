@@ -1,9 +1,10 @@
 """
 Twinkle FastAPI Server & WebSocket Telemetry Hub (Qualcomm QRB2210 Linux MPU).
 
-Serves the Parent & Digital Twin Dashboard, fuses 2 Hz STM32U585 sensor
-packets (or built-in demo simulator packets) with Open-Meteo / `air_cache.json`,
-runs 1D-CNN ONNX inference, and pushes risk commands back to the MCU.
+Serves the Parent & Clinical Digital Twin Dashboard, fuses 2 Hz STM32U585
+sensor packets (or built-in demo simulator packets) with Open-Meteo /
+`air_cache.json`, runs 1D-CNN ONNX inference + 4-tier clinical zone rules,
+and pushes risk commands back to the MCU.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .air_service import VALID_PROFILES, AirQualityService
-from .digital_twin import DigitalTwinEngine
+from .digital_twin import AGE_GROUPS, DigitalTwinEngine
 from .inference import BronchospasmCNNInference
 from .serial_bridge import McuSerialBridge, detect_serial_port
 from .simulator import VALID_SCENARIOS, PacketSimulator
@@ -39,6 +40,12 @@ class LockedSensorPacket(BaseModel):
     pm25: float
     o3: float
     humidity: float
+
+
+class ParentTogglesPayload(BaseModel):
+    cold_symptoms: Optional[bool] = None
+    night_waking: Optional[bool] = None
+    yellow_gt_24h: Optional[bool] = None
 
 
 class TwinkleRuntime:
@@ -120,7 +127,7 @@ class TwinkleRuntime:
             snap = self.twin.ingest_packet(pkt)
             snap["scenario"] = self.simulator.scenario
             await self.broadcast(snap)
-            await asyncio.sleep(0.5)  # 2 Hz locked cadence
+            await asyncio.sleep(0.5)
 
     async def _air_refresh_loop(self) -> None:
         while True:
@@ -161,7 +168,7 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
         finally:
             await rt.stop_background()
 
-    app = FastAPI(title="Twinkle Digital Twin", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Twinkle Digital Twin", version="1.1.0", lifespan=lifespan)
     app.state.runtime = rt
 
     if STATIC_DIR.exists():
@@ -194,9 +201,7 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
         if profile_name not in VALID_PROFILES:
             raise HTTPException(status_code=400, detail=f"Invalid profile: {profile_name}")
         reading = rt.air_service.set_profile(profile_name)
-        # Re-ingest latest sensor snapshot with updated outdoor air context immediately
-        latest_pkt = rt.twin.get_snapshot()["packet"]
-        snap = rt.twin.ingest_packet(latest_pkt)
+        snap = rt.twin.re_evaluate_latest()
         snap["scenario"] = rt.simulator.scenario
         await rt.broadcast(snap)
         return {"profile": reading.to_dict(), "state": snap}
@@ -207,6 +212,40 @@ def create_app(runtime: Optional[TwinkleRuntime] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Invalid scenario: {scenario_name}")
         rt.simulator.set_scenario(scenario_name)
         return {"scenario": scenario_name}
+
+    @app.post("/api/settings/age_group/{age_group}")
+    async def set_age_group(age_group: str) -> Dict[str, Any]:
+        if age_group not in AGE_GROUPS:
+            raise HTTPException(status_code=400, detail=f"Invalid age group: {age_group}")
+        snap = rt.twin.set_age_group(age_group)
+        snap["scenario"] = rt.simulator.scenario
+        await rt.broadcast(snap)
+        return snap
+
+    @app.post("/api/controls/toggles")
+    async def set_toggles(payload: ParentTogglesPayload) -> Dict[str, Any]:
+        snap = rt.twin.set_toggles(
+            cold_symptoms=payload.cold_symptoms,
+            night_waking=payload.night_waking,
+            yellow_gt_24h=payload.yellow_gt_24h,
+        )
+        snap["scenario"] = rt.simulator.scenario
+        await rt.broadcast(snap)
+        return snap
+
+    @app.post("/api/controls/reliever")
+    async def log_reliever() -> Dict[str, Any]:
+        snap = rt.twin.log_reliever_puff()
+        snap["scenario"] = rt.simulator.scenario
+        await rt.broadcast(snap)
+        return snap
+
+    @app.post("/api/controls/reliever/clear")
+    async def clear_reliever() -> Dict[str, Any]:
+        snap = rt.twin.clear_reliever_puffs()
+        snap["scenario"] = rt.simulator.scenario
+        await rt.broadcast(snap)
+        return snap
 
     @app.post("/api/packet")
     async def ingest_packet(packet: LockedSensorPacket) -> JSONResponse:
