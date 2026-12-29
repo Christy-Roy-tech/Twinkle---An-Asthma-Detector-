@@ -1,4 +1,4 @@
-# Twinkle — Physical AI Pediatric Bronchospasm Digital Twin
+<img width="1917" height="1043" alt="image" src="https://github.com/user-attachments/assets/f6747b4b-f060-4ca3-adb2-5b91315f15f8" /># Twinkle — Physical AI Pediatric Bronchospasm Digital Twin
 
 **MakerSpark 8-Hour Hardware Hackathon Project** | Target Hardware: **Arduino UNO Q** (`STM32U585` MCU + `Qualcomm QRB2210` Debian Linux MPU)
 
@@ -8,7 +8,7 @@ Twinkle is a non-invasive wearable + ambient digital twin for early pediatric br
 
 ## Hardware & Architecture (Strict 3-Sensor Configuration)
 
-> **No BME680 Sensor:** Twinkle uses **zero** indoor VOC or gas resistance sensors. Environmental inputs come exclusively from Open-Meteo outdoor air quality & weather (`pm25`, `o3`, `humidity`, `temp_c`) and `air_cache.json`.
+> **No BME680 Sensor:** Twinkle uses **zero** indoor VOC or gas resistance sensors. Environmental inputs come exclusively from Open-Meteo outdoor air quality & weather (`pm25`, `o3`, `humidity`, `temp_c`) and `air_cache.json`. 
 
 ### 1. MCU Side — `STM32U585` (3.3 V Logic)
 Firmware: [`firmware/twinkle_uno_q/twinkle_uno_q.ino`](firmware/twinkle_uno_q/twinkle_uno_q.ino)
@@ -67,7 +67,7 @@ uvicorn twinkle.server:app --host 0.0.0.0 --port 8000
 ```
 Open `http://localhost:8000` to view the live 2 Hz Digital Twin, switch Age Groups (`1–5 yrs` / `6+ yrs`), toggle Open-Meteo / `air_cache.json` profiles (`live_or_cached`, `clean`, `high_trigger`), log Salbutamol reliever puffs or symptom toggles, and switch demo scenarios (`resting_calm`, `toddler_play`, `early_bronchospasm`, `acute_trigger`).
 
-### Run on Arduino UNO Q (`QRB2210` Debian)
+### Run on Arduino UNO Q (`QRB2210` Debian) using Arduino Lab IDE for edge app making
 1. Flash `firmware/twinkle_uno_q/twinkle_uno_q.ino` to the `STM32U585`.
 2. On the Debian side:
    ```bash
@@ -85,4 +85,3 @@ python ml/train_and_export_onnx.py
 ```bash
 python -m unittest discover -s tests -v
 ```
-Co-authored-by: Reuben Skariah <reubenin12@gmail.com>
