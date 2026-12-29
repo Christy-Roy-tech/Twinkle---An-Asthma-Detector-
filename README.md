@@ -1,4 +1,4 @@
-<img width="1917" height="1043" alt="image" src="https://github.com/user-attachments/assets/f6747b4b-f060-4ca3-adb2-5b91315f15f8" /># Twinkle — Physical AI Pediatric Bronchospasm Digital Twin
+# Twinkle — Physical AI Pediatric Bronchospasm Digital Twin
 
 **MakerSpark 8-Hour Hardware Hackathon Project** | Target Hardware: **Arduino UNO Q** (`STM32U585` MCU + `Qualcomm QRB2210` Debian Linux MPU)
 
